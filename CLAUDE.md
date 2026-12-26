@@ -67,10 +67,14 @@ Read the monorepo root `CLAUDE.md` (The Emily Way) first; this file is repo-spec
   (static-heap allocator: init-before-heap + free-after-heap = FATAL). TLS/QUIC verification stays non-optional.
   Tests need `python3 -c "import aioquic"` (pip install aioquic); `user.bazelrc` can pass its site-packages with
   `--test_env=PYTHONPATH=...`.
-- HTTP/2 (v1.15): `h2-*` / `page-connect-tls` / `tls-request` sit around `open-tls`, `pump-h2` beside `pump-net` (which picks
-  the pump, so frame-loop and `embed-nav-step` need nothing). Slots 4012 (the live connection in slot 4 speaks h2), 4013 (this
-  navigation gave up on h2). The client is PARENA's `net/h2_client`: ONE connection in static regions, taken over by
-  `h2-start!`. It writes the page buffer itself (HTTP/1.1-shaped head, then DATA), so bank 0 must be selected when it is
-  pumped. ALPN is a global switch in `net/stream`: turn it on for one connect and off again (`page-connect-tls`), or an
-  `<img>`/css fetch will be answered in frames it cannot read. After `check-headers` always compare slot 10: a redirect has
-  already replaced the connection. Tests need `python3 -c "import h2"` (pip install h2).
+- HTTP/2 (v1.15, multiplexed v1.16): `h2-*` / `page-connect-tls` / `tls-request` sit around `open-tls`, `pump-h2` beside `pump-net`
+  (which picks the pump, so frame-loop and `embed-nav-step` need nothing), the sub-resources (`sub-*`, `h2-ask`, `h2-fan`,
+  `h2-subs`, `h2-rest`) behind `css-abort`. Slot map in the h2 header block: 4012 is the CONNECTION (fd + 1, 0 none) and outlives
+  slot 4, which is the PAGE's stream; 4013 this navigation gave up on h2; 4014-4018 and 4040-4053 the sub-resources. Image state 3 and
+  sheet state 4 mean "on its way over h2". The client is PARENA's `net/h2_client`: ONE connection in static regions, taken over by
+  `h2-start!`; it writes the stream banks itself (page = 0, stream s = `h2-bank` s), so bank 0 must be selected around `pump-net`.
+  There is one TLS session: `css-begin` and `img-pump` must not open an HTTP/1.0 one while slot 4012 is set, it would kill every
+  stream. What h2 will not carry is barred (4016/4017) and queued again, never retried on h2. ALPN is a global switch in
+  `net/stream`: on for one connect and off again (`page-connect-tls`). After `check-headers` always compare slot 10: a redirect has
+  already replaced the connection. `embed-nav-step` never clears slot 2 (dirty), so do not wait for it. Tests need
+  `python3 -c "import h2"` (pip install h2).

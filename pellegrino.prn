@@ -164,7 +164,7 @@
 ;; 614 rows painted so far by closed children, 615 gap px, 616 children entered, 617 revealed, 618 tag end,
 ;; 619 gap value, 620 gap owner (stack index).
 ;; Images: 621 tag index of the <img> being opened, 622 entry count (max 24); entry k at slot 700+4k:
-;; +0 tag index in the page buffer, +1 state (0 queued, 1 loaded, 2 failed), +2 image store id.
+;; +0 tag index in the page buffer, +1 state (0 queued, 1 loaded, 2 failed, 3 on its way over HTTP/2), +2 image store id.
 ;; 296 page background in use, 297 page background found this pass, 298 rule count last logged,
 ;; 600-608 scratch (md link range, scan-int end, lengths).
 ;; Rules: slot 40+4k = kind (1 tag, 2 class, 3 id, 5 *), hash, decl start, decl end   (k < 64)
@@ -4085,16 +4085,25 @@
       (pg-log-n "tls heap peak=" (stream-tls-heap-peak) dest)
       0))
 
-;; ---- HTTP/2 (v1.15) -------------------------------------------------------------------------------
+;; ---- HTTP/2 (v1.15; many streams at once since v1.16) --------------------------------------------------
 ;; PARENA's net/h2_client on the page's own TLS connection. h2 is OFFERED (ALPN) on every https page GET and the
-;; server decides; there is no scheme and no cache for it. The response streams: its head arrives in the page
+;; server decides; there is no scheme and no cache for it. The responses stream: the page's head arrives in the page
 ;; buffer as an HTTP/1.1 head and every DATA frame behind it, so check-headers, redirects, Alt-Svc and the
 ;; painting are the HTTP/1 ones and words still pour in as they land.
-;;   slot 4012   1 = the live connection in slot 4 speaks HTTP/2 (pump-net hands it to pump-h2)
+;; Everything at once: a stylesheet or <img> of the page's own origin is asked for on the SAME connection as soon as
+;; its tag has been laid out, up to six beside the page, while the page itself is still streaming. Each arrives in a
+;; stream bank of its own. The connection outlives the page's stream until nothing is left to ask for.
+;;   slot 4012   the open HTTP/2 connection's fd + 1, 0 = none (slot 4 is the same fd while the PAGE is streaming)
 ;;   slot 4013   1 = this navigation has given up on HTTP/2: its next connection offers no ALPN
-;; Failing before the head: one retry over HTTP/1.0 (only ever a GET, so asking twice is safe). Failing after it:
-;; what came is kept and marked cut short (slot 12 = 2) -- END_STREAM, not the end of the connection, says a
-;; response is whole. POST, images and stylesheets are never offered h2 and stay on HTTP/1.0.
+;;   slot 4014   frames in a row with nothing running and nothing to ask    4015  frames since anything arrived
+;;   slot 4016/4017   bit k = image k / sheet k is not for HTTP/2 (another origin, or h2 did not deliver it)
+;;   slot 4018   the most streams at once on this page (logged when it grows)
+;;   slot 4040+2s, 4041+2s   what stream s (1..6) carries: 0 nothing, 1 an image, 2 a sheet; and its index
+;; The page failing before its head: one retry over HTTP/1.0 (only ever a GET, so asking twice is safe). Failing after
+;; it: what came is kept and marked cut short (slot 12 = 2) -- END_STREAM, not the end of the connection, says a
+;; response is whole. A sub-resource h2 cannot deliver (reset, redirected, too big, connection lost) goes back in the
+;; queue for the HTTP/1.0 path, once, and that path starts when this connection is closed: there is one TLS session.
+;; A POST is never offered h2.
 (defn h2-offered? [] : I32
   (if (or (= (slot-get 1095) 1) (= (slot-get 4013) 1)) 0 1))
 
@@ -4110,17 +4119,18 @@
   (let [h (find-char path 35 0)]
     (if (< h 0) path (string/substring path 0 h dest))))
 
-(defn h2-request [(fd : I32) (host : String @ Region) (path : String @ Region) (dest : Arena @ Region)] : I32
+(defn h2-begin-page [(fd : I32) (host : String @ Region) (path : String @ Region) (dest : Arena @ Region)] : I32
   (let [st (h2-start! host (path-sans-fragment path dest) "PELLEGRINO/v1" "text/html,text/plain,*/*" dest)]
     (do (slot-set 6 1)
         (slot-set 4 fd)
-        (slot-set 4012 1)
+        (slot-set 4012 (+ fd 1))
+        (slot-set 4015 0)
         (pg-log-n "connected (h2); fd=" fd dest)
         0)))
 
 (defn tls-request [(fd : I32) (host : String @ Region) (path : String @ Region) (dest : Arena @ Region)] : I32
   (if (string/str-eq? (stream-tls-alpn) "h2")
-    (h2-request fd host path dest)
+    (h2-begin-page fd host path dest)
     (send-request fd host path dest)))
 
 (defn open-tls [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
@@ -4326,6 +4336,24 @@
       (slot-set 4 -1)
       0))
 
+;; say goodbye and close; what was still running is the caller's business
+(defn h2-hang-up [] : I32
+  (if (= (slot-get 4012) 0)
+    0
+    (let [fd (- (slot-get 4012) 1)
+          bye (h2-close! fd)
+          cl (stream-close fd)]
+      (slot-set 4012 0))))
+
+;; leaving the page: nothing it asked for matters any more
+(defn h2-forget [] : I32
+  (do (h2-hang-up)
+      (loop [s 1] (if (> s 6) 0 (do (slot-set (+ 4040 (* s 2)) 0) (recur (+ s 1)))))
+      (slot-set 4016 0)
+      (slot-set 4017 0)
+      (slot-set 4018 0)
+      (slot-set 4014 0)))
+
 (defn drop-conn [(dest : Arena @ Region)] : I32
   (if (>= (slot-get 4) 0)
     (close-open-conn (slot-get 4) dest)
@@ -4344,6 +4372,7 @@
 
 (defn start-nav [(url : String @ Region) (dest : Arena @ Region)] : I32
   (do
+    (h2-forget)
     (drop-conn dest)
     (h3-abort)
     (slot-set 4013 0)
@@ -4478,53 +4507,69 @@
 (defn mark-dirty-if [(r : I32)] : I32
   (if (> r 0) (slot-set 2 1) 0))
 
+;; the page's stream has ended; the connection may live on for its sub-resources
+(defn h2-page-closed [(dest : Arena @ Region)] : I32
+  (do (slot-set 4 -1)
+      (slot-set 2 1)
+      (slot-set 4014 0)
+      (slot-set 4015 0)
+      (pg-log-n "stream closed; bytes=" (stream-len) dest)
+      0))
+
 ;; no head yet: nothing of this response has been shown, so ask again in HTTP/1.0 (a half-written head goes first)
-(defn h2-fall-back [(fd : I32) (dest : Arena @ Region)] : I32
-  (do (stream-close fd)
+(defn h2-fall-back [(dest : Arena @ Region)] : I32
+  (do (h2-hang-up)
       (slot-set 4 -1)
       (slot-set 4013 1)
       (stream-reset)
       (pg-log "h2: falling back to HTTP/1.0")
       (open-conn (cururl-get) dest)))
 
-(defn h2-cut-short [(fd : I32) (dest : Arena @ Region)] : I32
+(defn h2-cut-short [(dest : Arena @ Region)] : I32
   (do (slot-set 12 2)
       (pg-log "h2: response cut short -- page may be truncated")
-      (close-conn fd 0 dest)))
+      (h2-page-closed dest)))
 
-(defn h2-failed [(st : I32) (fd : I32) (dest : Arena @ Region)] : I32
+(defn h2-failed [(st : I32) (dest : Arena @ Region)] : I32
   (do (pg-log-n "h2 FAILED status=" st dest)
-      (pg-log-n "h2: error code=" (h2-error-code) dest)
-      (if (= (h2-http-status) 0) (h2-fall-back fd dest) (h2-cut-short fd dest))))
+      (pg-log-n "h2: error code=" (if (< (h2-conn-status) 0) (h2-error-code) (h2-stream-error 0)) dest)
+      (if (= (h2-http-status 0) 0) (h2-fall-back dest) (h2-cut-short dest))))
 
-(defn h2-ended [(r : I32) (fd : I32) (dest : Arena @ Region)] : I32
-  (if (= r 2)
-    (do (pg-log-n "h2 ok; body bytes=" (h2-body-len) dest)
-        (close-conn fd 0 dest))
-    (h2-failed r fd dest)))
+(defn h2-page-ok [(dest : Arena @ Region)] : I32
+  (do (pg-log-n "h2 ok; body bytes=" (h2-body-len 0) dest)
+      (h2-page-closed dest)))
 
-;; after something arrived: the head may be in, and it may be a redirect -- then start-nav has already replaced
-;; this connection (slot 10 moved on) and it must not be touched again. 1 = still ours and still running
-(defn h2-landed [(r : I32) (fd : I32) (gen : I32) (dest : Arena @ Region)] : I32
-  (let [d (slot-set 2 1)
-        c (check-headers dest)]
-    (if (not (= (slot-get 10) gen))
-      0
-      (if (= r 1) 1 (* 0 (h2-ended r fd dest))))))
+(defn h2-page-status [(st : I32) (dest : Arena @ Region)] : I32
+  (if (= st 0) 0 (if (= st 1) (h2-page-ok dest) (h2-failed st dest))))
+
+;; The page's stream after a read: its head may be in, and it may be a redirect -- then start-nav has already replaced
+;; this connection (slot 10 moved on) and nothing here may be touched again. 1 = still the same page
+(defn h2-page [(before : I32) (gen : I32) (dest : Arena @ Region)] : I32
+  (let [d (if (> (stream-len) before) (slot-set 2 1) 0)
+        c (check-headers dest)
+        same (if (= (slot-get 10) gen) 1 0)
+        r (if (= same 1) (h2-page-status (h2-stream-status 0) dest) 0)]
+    same))
+
+;; read whatever has landed (at most 16 reads a frame) and count the frames in which nothing did
+(defn h2-read [(fd : I32)] : I32
+  (loop [k 0 r 1 any 0]
+    (if (or (>= k 16) (not (= r 1)))
+      (slot-set 4015 (if (= any 1) 0 (+ (slot-get 4015) 1)))
+      (let [n (h2-pump! fd)]
+        (recur (+ k 1) n (if (= n 1) 1 any))))))
 
 (defn pump-h2 [(fd : I32) (dest : Arena @ Region)] : I32
-  (let [gen (slot-get 10)]
-    (loop [k 0 more 1]
-      (if (or (= more 0) (>= k 16))
-        0
-        (let [r (h2-pump! fd)
-              m (if (= r 0) 0 (h2-landed r fd gen dest))]
-          (recur (+ k 1) m))))))
+  (let [gen (slot-get 10)
+        before (stream-len)
+        r (h2-read fd)
+        same (if (>= (slot-get 4) 0) (h2-page before gen dest) 1)]
+    (if (and (= same 1) (> (slot-get 4012) 0)) (h2-subs dest) 0)))
 
 ;; pull whatever has landed (a bounded amount per frame so the window stays responsive)
 (defn pump-net [(dest : Arena @ Region)] : I32
-  (if (and (>= (slot-get 4) 0) (= (slot-get 4012) 1))
-    (pump-h2 (slot-get 4) dest)
+  (if (> (slot-get 4012) 0)
+    (pump-h2 (- (slot-get 4012) 1) dest)
     (pump-h1 dest)))
 
 (defn pump-h1 [(dest : Arena @ Region)] : I32
@@ -5036,7 +5081,7 @@
       (if (= (slot-get (+ 701 (* k 4))) 0) k (recur (+ k 1))))))
 
 (defn img-pump [] : I32
-  (if (and (= (slot-get 6) 1) (and (< (slot-get 4) 0) (and (>= (slot-get 5) 0) (= (css-busy) 0))))
+  (if (and (and (= (slot-get 6) 1) (= (slot-get 4012) 0)) (and (< (slot-get 4) 0) (and (>= (slot-get 5) 0) (= (css-busy) 0))))
     (let [k (img-next)]
       (if (< k 0)
         0
@@ -5049,7 +5094,7 @@
 ;; table. A sheet is fetched through the stream module's second bank, one non-blocking pull batch per frame; the page
 ;; keeps painting meanwhile, and when the text lands the whole page is restyled from the first byte: the layout
 ;; shifts, by design. Plain-http sheets start while the page itself is still streaming; https sheets wait for the
-;; page stream to end (the TLS client holds one session). Connect/handshake still block, same as <img>.
+;; page stream to end (the TLS client holds one session), and for its HTTP/2 connection, which has first call on them. Connect/handshake still block, same as <img>.
 ;; Slots: 1640 sheet count, 1641 sheet being fetched (-1 none), 1642 its stream handle, 1643 idle frames,
 ;; 1646/1647 viewport width/height, 1634 % base px (16), 1632/1633 calc end/position, 1740 custom property count.
 (defn css-request [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
@@ -5117,7 +5162,7 @@
       (let [url (sheet-url k page dest)]
         (cond
           ((= (string/length url) 0) (css-fail k "(no usable href)" dest))
-          ((and (>= (slot-get 4) 0) (= (url-https? url) 1)) 0)
+          ((and (or (>= (slot-get 4) 0) (> (slot-get 4012) 0)) (= (url-https? url) 1)) 0)
           (true (css-open k url dest)))))))
 
 ;; pulls until nothing more has landed: 1 data keeps coming, 0 nothing yet, -1 the stream ended
@@ -5210,6 +5255,153 @@
         (css-reset)
         0)))
 
+
+;; ---- HTTP/2 sub-resources: the page's own stylesheets and images on its own connection (see the h2 header) ----
+
+(defn h2-barred [(kind : I32) (k : I32)] : I32
+  (if (= (bit-and (shr (slot-get (+ 4015 kind)) k) 1) 1) 1 0))
+
+(defn h2-bar [(kind : I32) (k : I32)] : I32
+  (slot-set (+ 4015 kind) (bit-or (slot-get (+ 4015 kind)) (shl 1 k))))
+
+;; state of image / sheet k: 0 = queued, whoever comes first may fetch it
+(defn sub-state [(kind : I32) (k : I32)] : I32
+  (if (= kind 1) (slot-get (+ 701 (* k 4))) (sh-get k 1)))
+
+(defn sub-state! [(kind : I32) (k : I32) (v : I32)] : I32
+  (if (= kind 1) (slot-set (+ 701 (* k 4)) v) (sh-set k 1 v)))
+
+(defn sub-count [(kind : I32)] : I32
+  (if (= kind 1) (slot-get 622) (slot-get 1640)))
+
+(defn sub-url [(kind : I32) (k : I32) (dest : Arena @ Region)] : String
+  (if (= kind 1) (img-src-url k dest) (sheet-url k (stream-buf) dest)))
+
+(defn sub-accept [(kind : I32)] : String
+  (if (= kind 1) "image/png,*/*" "text/css,*/*;q=0.1"))
+
+(defn same-origin? [(url : String @ Region) (dest : Arena @ Region)] : I32
+  (if (and (= (url-https? url) 1) (string/str-eq? (url-origin url dest) (url-origin (cururl-get) dest))) 1 0))
+
+(defn h2-carries [(s : I32) (kind : I32) (k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (do (slot-set (+ 4040 (* s 2)) kind)
+      (slot-set (+ 4041 (* s 2)) k)
+      (sub-state! kind k (if (= kind 1) 3 4))
+      (slot-set 4014 0)
+      (pg-log (string/concat (if (= kind 1) "img: fetch " "css: fetch ") url dest))
+      (if (> (h2-running) (slot-get 4018))
+        (pg-log-n "h2: streams at once=" (slot-set 4018 (h2-running)) dest)
+        0)
+      1))
+
+(defn h2-ask-url [(kind : I32) (k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (let [s (h2-request! (host-header (url-host url dest) (url-port url) url dest)
+                       (path-sans-fragment (url-path url dest) dest) "PELLEGRINO/v1" (sub-accept kind) dest)]
+    (if (= s 0) 0
+      (if (< s 0) (* 0 (h2-bar kind k)) (h2-carries s kind k url dest)))))
+
+;; ask for one queued sub-resource. 1 = asked, 0 = not now or not here (then it is barred and the next one may go)
+(defn h2-ask [(kind : I32) (k : I32) (dest : Arena @ Region)] : I32
+  (let [url (sub-url kind k dest)]
+    (if (or (= (string/length url) 0) (= (same-origin? url dest) 0))
+      (* 0 (h2-bar kind k))
+      (h2-ask-url kind k url dest))))
+
+;; first queued one that h2 may still carry, -1 if none
+(defn h2-queued [(kind : I32)] : I32
+  (loop [k 0]
+    (if (>= k (sub-count kind))
+      -1
+      (if (and (= (sub-state kind k) 0) (= (h2-barred kind k) 0)) k (recur (+ k 1))))))
+
+;; ask for all that is queued, until the client says "not now"
+(defn h2-fan [(kind : I32) (dest : Arena @ Region)] : I32
+  (loop [n 0]
+    (let [k (h2-queued kind)]
+      (if (or (< k 0) (>= n 24))
+        0
+        (let [a (h2-ask kind k dest)]
+          (if (and (= a 0) (= (h2-barred kind k) 0)) 0 (recur (+ n 1))))))))
+
+;; back in the queue, for the HTTP/1.0 path
+(defn h2-hand-back [(kind : I32) (k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (do (h2-bar kind k)
+      (sub-state! kind k 0)
+      (pg-log (string/concat "h2: over to HTTP/1.0 " url dest))
+      0))
+
+(defn sub-failed [(kind : I32) (k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (let [busy (slot-get 1641)
+        r (if (= kind 1) (img-done k -1 url dest) (css-fail k url dest))]
+    (* 0 (slot-set 1641 busy))))
+
+;; the selected bank holds a whole HTTP/1.1-shaped response with status 200. A sheet of our own may be on its way over
+;; HTTP/1.0 at the same time (plain http, another host): slot 1641 is that one's and is put back.
+(defn sub-loaded [(kind : I32) (k : I32) (he : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (let [busy (slot-get 1641)
+        r (if (= kind 1) (img-done k (img-decode he dest) url dest) (css-done k he url dest))]
+    (* 0 (slot-set 1641 busy))))
+
+(defn sub-arrived [(kind : I32) (k : I32) (s : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (let [old (stream-bank (h2-bank s))
+        code (h2-http-status s)
+        r (if (= code 200) (sub-loaded kind k (find-hdr-end (stream-buf) (stream-len)) url dest) 0)
+        back (stream-bank old)]
+    (cond
+      ((= code 200) 0)
+      ((and (>= code 301) (<= code 308)) (h2-hand-back kind k url dest))
+      (true (sub-failed kind k url dest)))))
+
+(defn h2-settle-sub [(s : I32) (dest : Arena @ Region)] : I32
+  (let [kind (slot-get (+ 4040 (* s 2)))
+        k (slot-get (+ 4041 (* s 2)))
+        url (sub-url kind k dest)
+        r (if (= (h2-stream-status s) 1) (sub-arrived kind k s url dest) (h2-hand-back kind k url dest))
+        f (h2-release! s)
+        c (slot-set 4014 0)]
+    (slot-set (+ 4040 (* s 2)) 0)))
+
+;; stream carrying something: 1 = with any status, 2 = whose response has ended. Its index, 0 if none
+(defn h2-carrying [(want : I32)] : I32
+  (loop [s 1]
+    (if (> s 6)
+      0
+      (if (and (> (slot-get (+ 4040 (* s 2))) 0) (or (= want 1) (not (= (h2-stream-status s) 0))))
+        s
+        (recur (+ s 1))))))
+
+;; nothing has arrived for ~6 s with the page long done: the same patience the HTTP/1.0 fetches have, and no retry
+(defn h2-give-up [(dest : Arena @ Region)] : I32
+  (do (pg-log "h2: sub-resources timed out")
+      (loop [s 1]
+        (if (> s 6)
+          0
+          (let [kind (slot-get (+ 4040 (* s 2)))
+                k (slot-get (+ 4041 (* s 2)))
+                r (if (> kind 0) (sub-failed kind k (sub-url kind k dest) dest) 0)
+                z (slot-set (+ 4040 (* s 2)) 0)]
+            (recur (+ s 1)))))
+      (h2-hang-up)))
+
+;; When to let go of the connection. The page is done and nothing is under way: after a few quiet frames (the last
+;; paint may still find an <img>), or, with something queued that the server keeps refusing to take, after a second.
+(defn h2-rest [(dest : Arena @ Region)] : I32
+  (if (> (h2-carrying 1) 0)
+    (if (> (slot-get 4015) 700) (h2-give-up dest) 0)
+    (let [quiet (slot-set 4014 (+ (slot-get 4014) 1))
+          queued (if (or (>= (h2-queued 1) 0) (>= (h2-queued 2) 0)) 1 0)]
+      (if (or (< (h2-conn-status) 0) (> quiet (if (= queued 1) 125 5))) (h2-hang-up) 0))))
+
+;; once per frame while the connection is open: take in one response that has ended (an image is decoded in this
+;; frame), ask for what has been found since, sheets before images, and see whether that was all
+(defn h2-subs [(dest : Arena @ Region)] : I32
+  (with-arena [fr :region/scratch 65536]
+    (let [s (h2-carrying 2)
+          t (if (> s 0) (h2-settle-sub s &mut fr) 0)
+          open (if (= (h2-conn-status) 0) 1 0)
+          a (if (= open 1) (h2-fan 2 &mut fr) 0)
+          b (if (= open 1) (h2-fan 1 &mut fr) 0)]
+      (if (>= (slot-get 4) 0) 0 (h2-rest &mut fr)))))
 
 ;; ---- form submission: GET appends ?name=value&..., POST sends the same urlencoded body ----
 ;; The encoded pairs are built in the line buffer (1023 bytes max: a bigger form is refused, not truncated).

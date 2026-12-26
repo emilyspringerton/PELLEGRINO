@@ -28,7 +28,8 @@
 #                                      sheets (huge, cyclic, malformed, junk, missing, refused) never crash it
 #  25-31. HTTP/2                  negotiated by ALPN and streamed into the page; redirects; leaving a live stream;
 #                                      falling back to HTTP/1.0 when h2 fails before the head, marking the page when it
-#                                      fails after; what stays on HTTP/1.0 (POST, css, img); certificates as strict as ever
+#                                      fails after; page, css and images interleaved on one connection, and what still
+#                                      goes over HTTP/1.0; certificates as strict as ever
 #  14. bundle beside the exe           (Windows/Wine only: PELLEGRINO_WINE + PELLEGRINO_EXE_DIR) cacert.pem next
 #                                      to the exe is found even when its directory is not ANSI-representable
 set -euo pipefail
@@ -456,11 +457,58 @@ if python3 -c "import h2" 2>/dev/null; then
   for n in "http status=200" "h2 FAILED status=-4" "h2: response cut short" "stream closed; bytes=" "clean exit"; do need "$n"; done
   absent "falling back"   # it was already on the glass
 
-  echo "== 29. a POST, a stylesheet and an image stay on HTTP/1.0"
+  echo "== 29. everything at once: page, stylesheets and images interleaved on one HTTP/2 connection"
+  python3 - <<'PY'
+import struct, zlib
+def png(w, h, rgb):
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"tEXt", b"pad\0" + b"x" * 20000) \
+        + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+for k in range(1, 9):
+    open("www/m%d.png" % k, "wb").write(png(10 + k, 8, (30 * k, 255 - 30 * k, 90)))
+open("www/together.html", "w").write('<html><head><link rel="stylesheet" href="/imp.css"><link rel="stylesheet" href="ext.css"></head><body>'
+    '<p>first half</p>' + "".join('<img src="/m%d.png" alt="m%d">' % (k, k) for k in range(1, 5)) + '<!-- half --><p>second half</p>'
+    + "".join('<img src="m%d.png" alt="m%d">' % (k, k) for k in range(5, 9)) + '</body></html>\n')
+PY
+  : > proto.log
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/together.html"
+  for n in "h2 ok; body bytes=$(wc -c < www/together.html)" "h2: streams at once=7" "css: loaded 44 bytes $H2/imp.css" "css: loaded [0-9]* bytes $H2/ext.css" "clean exit"; do need "$n"; done
+  for k in 1 2 3 4 5 6 7 8; do need "img: loaded $H2/m$k.png $((10 + k))"; asked "h2 GET /m$k.png"; done
+  absent "FAILED"; absent "HTTP/1.0"; absent "failed"
+  [ "$(grep -c '^h2 connection' proto.log)" -eq 1 ] && ! grep '^h1' proto.log || { echo "FAIL: more than one connection"; cat proto.log; exit 1; }
+  a=$(line_of "img: fetch $H2/m4.png"); b=$(line_of "h2 ok; body bytes=")   # asked for while the page was still open
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] || { echo "FAIL: images waited for the page"; cat pellegrino.log; exit 1; }
+
+  echo "== 29b. what HTTP/2 does not deliver, and other origins, still load over HTTP/1.0; a 404 is not asked twice"
+  : > proto.log
+  printf '<link rel="stylesheet" href="http://127.0.0.1:%s/ext.css"><p>a<img src="/refused.png"> b<img src="/moved.png"> c<img src="/gone.png"> d<img src="https://localhost:%s/red.png"> e<img src="/m1.png"></p>\n' "$PORT" "$TLSPORT" > www/mixed.html
+  cp www/red.png www/refused.png
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/mixed.html"
+  for n in "img: loaded $H2/m1.png 11" "h2: over to HTTP/1.0 $H2/refused.png" "img: loaded $H2/refused.png 20" "h2: over to HTTP/1.0 $H2/moved.png" \
+           "img: failed $H2/gone.png" "img: loaded https://localhost:$TLSPORT/red.png 20" "css: loaded [0-9]* bytes http://127.0.0.1:$PORT/ext.css" "clean exit"; do need "$n"; done
+  asked "h1 GET /refused.png "; asked "h1 GET /moved.png "
+  [ "$(grep -c 'gone.png' proto.log)" -eq 1 ] || { echo "FAIL: a 404 was asked for again"; cat proto.log; exit 1; }
+  ! grep '^h1 GET /m1.png' proto.log || { echo "FAIL: m1.png was fetched twice"; exit 1; }
+
+  echo "== 29c. the connection dies with images under way: the page stands and they come over HTTP/1.0"
+  : > proto.log
+  cp www/red.png www/die.png
+  printf '<p>x<img src="/never.png"><img src="/die.png"><img src="/m2.png"></p>\n' > www/die.html
+  cp www/m1.png www/never.png
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/die.html"
+  for n in "h2 ok; body bytes=" "h2: over to HTTP/1.0 $H2/never.png" "img: loaded $H2/never.png 11" "img: loaded $H2/die.png 20" "img: loaded $H2/m2.png 12" "clean exit"; do need "$n"; done
+  absent "truncated"
+  [ "$(grep -c '^h2 connection' proto.log)" -eq 1 ] || { echo "FAIL: HTTP/2 was tried again"; cat proto.log; exit 1; }
+
+  echo "== 29d. leaving a page with sub-resources under way; a POST stays on HTTP/1.0"
   printf '<link rel="stylesheet" href="/imp.css"><p class="box">styled</p><img src="/red.png" alt="red">\n' > www/h2subs.html
-  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/h2subs.html"
-  for n in "h2 ok; body bytes=" "css: loaded 44 bytes $H2/imp.css" "img: loaded $H2/red.png 20" "clean exit"; do need "$n"; done
-  asked "h2 GET /h2subs.html"; asked "h1 GET /imp.css "; asked "h1 GET /red.png "
+  printf '<p>one<img src="/never.png"><img src="/m2.png"></p>\n' > www/never.html
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/never.html $H2/h2subs.html"
+  for n in "img: fetch $H2/never.png" "navigate $H2/h2subs.html" "css: loaded 44 bytes $H2/imp.css" "img: loaded $H2/red.png 20" "clean exit"; do need "$n"; done
+  absent "never.png 2"; absent "timed out"
   SSL_CERT_FILE="$WORK/good.pem" run "--smoke-form=$H2/form_post.html"
   need "form: POST $H2/submit"
   asked "h1 POST /submit p=xhello+world+%26+co&h=a+b"

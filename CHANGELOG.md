@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-26 (v1.16 -- everything at once)
+- **HTTP/2 multiplexing.** The page, its stylesheets and its images arrive interleaved on one connection. A same-origin
+  `<link rel=stylesheet>`, `@import` or `<img>` is asked for as soon as it is laid out, up to six at a time beside the page and
+  while the page is still streaming; before, each one waited for the page to end and then opened its own TLS connection.
+- What HTTP/2 does not deliver (a reset or redirected sub-resource, a lost connection) goes over HTTP/1.0 afterwards, once.
+  Other origins and POST use HTTP/1.0 as before. A sub-resource that says nothing for ~6 s after the page is done is failed.
+- Log: `h2: streams at once=N` when a page reaches a new high, `img: fetch`, `h2: over to HTTP/1.0`.
+- Slots 4012 (meaning changed: the connection), 4014-4018, 4040-4053. 12 MiB more address space (BSS; six 2 MiB buffers, touched
+  only when used). Embedders: no new files since v1.15, but `net/h2_client.prn` and the runtime header must be from this pin.
+- Tests: smoke sections 29-29d; 29 is a page whose server sends the second half only after six sub-resources have been asked for,
+  which v0.20.0 cannot load. By hand: Go's `net/http` (stylesheet and five images in place while the text was still arriving).
+
 ## 2026-12-26 (HTTP/3: forged headers refused)
 - **Security fix.** Over HTTP/3 a CR or LF inside a header value was read back as another header line, so a server that echoes
   input into a header could be made to send this browser a `location` it never wrote (v0.20.0 and before follow it). Such a
