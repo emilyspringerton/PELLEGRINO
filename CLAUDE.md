@@ -67,3 +67,10 @@ Read the monorepo root `CLAUDE.md` (The Emily Way) first; this file is repo-spec
   (static-heap allocator: init-before-heap + free-after-heap = FATAL). TLS/QUIC verification stays non-optional.
   Tests need `python3 -c "import aioquic"` (pip install aioquic); `user.bazelrc` can pass its site-packages with
   `--test_env=PYTHONPATH=...`.
+- HTTP/2 (v1.15): `h2-*` / `page-connect-tls` / `tls-request` sit around `open-tls`, `pump-h2` beside `pump-net` (which picks
+  the pump, so frame-loop and `embed-nav-step` need nothing). Slots 4012 (the live connection in slot 4 speaks h2), 4013 (this
+  navigation gave up on h2). The client is PARENA's `net/h2_client`: ONE connection in static regions, taken over by
+  `h2-start!`. It writes the page buffer itself (HTTP/1.1-shaped head, then DATA), so bank 0 must be selected when it is
+  pumped. ALPN is a global switch in `net/stream`: turn it on for one connect and off again (`page-connect-tls`), or an
+  `<img>`/css fetch will be answered in frames it cannot read. After `check-headers` always compare slot 10: a redirect has
+  already replaced the connection. Tests need `python3 -c "import h2"` (pip install h2).

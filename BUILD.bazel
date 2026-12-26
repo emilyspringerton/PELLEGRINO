@@ -24,6 +24,9 @@ parena_compile_c(
         "@parena//stdlib:crypto/quic_crypto.prn",
         "@parena//stdlib:net/quic_tls.prn",
         "@parena//stdlib:net/quic_client.prn",
+        # HTTP/2 over the same TLS stream (rung 3); h2_wire shares h3_wire's integers and Huffman code
+        "@parena//stdlib:net/h2_wire.prn",
+        "@parena//stdlib:net/h2_client.prn",
     ],
 )
 
@@ -62,6 +65,7 @@ sh_test(
     srcs = ["tests/smoke.sh"],
     data = [
         ":pellegrino",
+        "tests/smoke_h2_server.py",
         "tests/smoke_h3_server.py",
         "tests/smoke_server.py",
     ],

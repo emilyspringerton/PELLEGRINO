@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-26 (v1.15 -- HTTP/2)
+- **HTTP/2.** Every `https://` page GET offers h2 through ALPN; if the server takes it, PARENA's new `net/h2_client` fetches
+  the page over the same verified TLS stream and writes it into the page buffer as it lands (HTTP/1.1-shaped head, then each
+  DATA frame), so painting, redirects and Alt-Svc are the existing code. POST, images and stylesheets stay on HTTP/1.0.
+- Failing before the head: one retry over HTTP/1.0, without ALPN. Failing after it: the page is kept, the status bar and the
+  log say it was cut short (slot 12 = 2). A response is whole when END_STREAM says so, not when the connection ends.
+- A `#fragment` in the URL is not sent to an h2 server. (HTTP/1.0 requests still carry it, as before.)
+- Slots 4012/4013. No new heap use: about 150 KB of static regions in the PARENA runtime.
+- Build: `BUILD.bazel` and `scripts/embed_test.sh` add `net/h2_wire.prn` and `net/h2_client.prn`; `MODULE.bazel` pin -> the
+  PARENA commit that has them. Embedders (SHANKPIT's vendored `pellegrino_gen.inc`) that regenerate must add the two files.
+- Tests: `tests/smoke.sh` sections 25-31 against `tests/smoke_h2_server.py` (hyper-h2, with HTTP/1.0 on the same port, and a log
+  of which protocol each request used); skipped with a loud message when python3 `h2` is missing. CI installs it, for the Wine
+  job too. Sections 1-24 pass unchanged. By hand: Go's `net/http`, including a page captured while it was still streaming.
+- Honest: one stream at a time, so nothing is multiplexed yet. Not tried against live internet servers (no direct route out
+  of the build box). The Windows exe was cross-compiled but not run (Wine does not start there); CI's Wine job is the first run.
+  (session: unknown)
+
 ## 2026-10-15 (v1.13 -- HTTP/3, kanban #650-#655)
 - **HTTP/3 over QUIC.** `h3://host/path` fetches over QUIC v1 + TLS 1.3 + HTTP/3 (QPACK static, Huffman decode);
   `https://` upgrades to it after an `Alt-Svc: h3=":port"` response, per origin (host + port) in a small

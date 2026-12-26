@@ -5,18 +5,20 @@
 
 ;; v1: live HTTP(S). `pellegrino https://host/path` (or `:` then a URL in the window) opens a TCP
 ;; connection (net/stream, winsock on Windows), wraps it in TLS for https:// (mbedTLS via the PARENA
-;; runtime; chain + hostname always verified), sends HTTP/1.0, and paints the body as bytes land.
+;; runtime; chain + hostname always verified), speaks HTTP/2 where the server does (ALPN) and HTTP/1.0 where it
+;; does not, and paints the body as bytes land.
 ;; v0 scope (agile, working software first): bytes "pour onto the glass" from a source (embedded
 ;; page, or a file path argument), tags are stripped, layout is a drifting cursor over a cell grid,
 ;; glyphs are drawn from an embedded 5x8 bitmap font via filled rects. Newly arrived bytes are
 ;; tinted (the packet visualizer vibe) and a loading-horizon line tracks the stream front.
 ;; v1.1: hypertext. <a href> text is drawn blue + underlined; a left click on a link navigates to its
 ;; (absolute, root-relative, scheme-relative or directory-relative) target. #fragments and non-http
-;; schemes (mailto:, javascript:, ...) are ignored. Not yet: HTTP/2/3, chunked/keep-alive, CSS, images.
+;; schemes (mailto:, javascript:, ...) are ignored. Not yet: chunked/keep-alive.
 
 (module pellegrino)
 (import string)
 (import net/stream)
+(import net/h2_client)
 (import image/store)
 (import bytes)
 (import image/png)
@@ -4054,6 +4056,7 @@
   (let [req (if (= (slot-get 1095) 1) (post-head host path dest) (get-head host path dest))]
     (do (slot-set 6 1)
         (slot-set 4 fd)
+        (slot-set 4012 0)
         (pg-log-n "connected; fd=" fd dest)
         (stream-send fd req)
         0)))
@@ -4082,13 +4085,51 @@
       (pg-log-n "tls heap peak=" (stream-tls-heap-peak) dest)
       0))
 
+;; ---- HTTP/2 (v1.15) -------------------------------------------------------------------------------
+;; PARENA's net/h2_client on the page's own TLS connection. h2 is OFFERED (ALPN) on every https page GET and the
+;; server decides; there is no scheme and no cache for it. The response streams: its head arrives in the page
+;; buffer as an HTTP/1.1 head and every DATA frame behind it, so check-headers, redirects, Alt-Svc and the
+;; painting are the HTTP/1 ones and words still pour in as they land.
+;;   slot 4012   1 = the live connection in slot 4 speaks HTTP/2 (pump-net hands it to pump-h2)
+;;   slot 4013   1 = this navigation has given up on HTTP/2: its next connection offers no ALPN
+;; Failing before the head: one retry over HTTP/1.0 (only ever a GET, so asking twice is safe). Failing after it:
+;; what came is kept and marked cut short (slot 12 = 2) -- END_STREAM, not the end of the connection, says a
+;; response is whole. POST, images and stylesheets are never offered h2 and stay on HTTP/1.0.
+(defn h2-offered? [] : I32
+  (if (or (= (slot-get 1095) 1) (= (slot-get 4013) 1)) 0 1))
+
+;; ALPN is switched on for this one connect only: every other TLS user here reads HTTP/1
+(defn page-connect-tls [(host : String @ Region) (port : I32)] : I32
+  (let [on (stream-tls-offer-h2! (h2-offered?))
+        fd (stream-connect-tls host port)
+        off (stream-tls-offer-h2! 0)]
+    fd))
+
+;; a #fragment is ours, not the server's; h2 servers may refuse a :path that has one
+(defn path-sans-fragment [(path : String @ Region) (dest : Arena @ Region)] : String
+  (let [h (find-char path 35 0)]
+    (if (< h 0) path (string/substring path 0 h dest))))
+
+(defn h2-request [(fd : I32) (host : String @ Region) (path : String @ Region) (dest : Arena @ Region)] : I32
+  (let [st (h2-start! host (path-sans-fragment path dest) "PELLEGRINO/v1" "text/html,text/plain,*/*" dest)]
+    (do (slot-set 6 1)
+        (slot-set 4 fd)
+        (slot-set 4012 1)
+        (pg-log-n "connected (h2); fd=" fd dest)
+        0)))
+
+(defn tls-request [(fd : I32) (host : String @ Region) (path : String @ Region) (dest : Arena @ Region)] : I32
+  (if (string/str-eq? (stream-tls-alpn) "h2")
+    (h2-request fd host path dest)
+    (send-request fd host path dest)))
+
 (defn open-tls [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
                 (dest : Arena @ Region)] : I32
-  (let [fd (stream-connect-tls host port)]
+  (let [fd (page-connect-tls host port)]
     (if (< fd 0)
       (tls-failed dest)
       (do (log-tls fd dest)
-          (send-request fd (host-header host port url dest) path dest)))))
+          (tls-request fd (host-header host port url dest) path dest)))))
 
 (defn open-plain [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
                   (dest : Arena @ Region)] : I32
@@ -4305,6 +4346,7 @@
   (do
     (drop-conn dest)
     (h3-abort)
+    (slot-set 4013 0)
     (slot-set 4011 (h3-scheme? url))
     (stream-reset)
     (css-abort)
@@ -4436,8 +4478,56 @@
 (defn mark-dirty-if [(r : I32)] : I32
   (if (> r 0) (slot-set 2 1) 0))
 
+;; no head yet: nothing of this response has been shown, so ask again in HTTP/1.0 (a half-written head goes first)
+(defn h2-fall-back [(fd : I32) (dest : Arena @ Region)] : I32
+  (do (stream-close fd)
+      (slot-set 4 -1)
+      (slot-set 4013 1)
+      (stream-reset)
+      (pg-log "h2: falling back to HTTP/1.0")
+      (open-conn (cururl-get) dest)))
+
+(defn h2-cut-short [(fd : I32) (dest : Arena @ Region)] : I32
+  (do (slot-set 12 2)
+      (pg-log "h2: response cut short -- page may be truncated")
+      (close-conn fd 0 dest)))
+
+(defn h2-failed [(st : I32) (fd : I32) (dest : Arena @ Region)] : I32
+  (do (pg-log-n "h2 FAILED status=" st dest)
+      (pg-log-n "h2: error code=" (h2-error-code) dest)
+      (if (= (h2-http-status) 0) (h2-fall-back fd dest) (h2-cut-short fd dest))))
+
+(defn h2-ended [(r : I32) (fd : I32) (dest : Arena @ Region)] : I32
+  (if (= r 2)
+    (do (pg-log-n "h2 ok; body bytes=" (h2-body-len) dest)
+        (close-conn fd 0 dest))
+    (h2-failed r fd dest)))
+
+;; after something arrived: the head may be in, and it may be a redirect -- then start-nav has already replaced
+;; this connection (slot 10 moved on) and it must not be touched again. 1 = still ours and still running
+(defn h2-landed [(r : I32) (fd : I32) (gen : I32) (dest : Arena @ Region)] : I32
+  (let [d (slot-set 2 1)
+        c (check-headers dest)]
+    (if (not (= (slot-get 10) gen))
+      0
+      (if (= r 1) 1 (* 0 (h2-ended r fd dest))))))
+
+(defn pump-h2 [(fd : I32) (dest : Arena @ Region)] : I32
+  (let [gen (slot-get 10)]
+    (loop [k 0 more 1]
+      (if (or (= more 0) (>= k 16))
+        0
+        (let [r (h2-pump! fd)
+              m (if (= r 0) 0 (h2-landed r fd gen dest))]
+          (recur (+ k 1) m))))))
+
 ;; pull whatever has landed (a bounded amount per frame so the window stays responsive)
 (defn pump-net [(dest : Arena @ Region)] : I32
+  (if (and (>= (slot-get 4) 0) (= (slot-get 4012) 1))
+    (pump-h2 (slot-get 4) dest)
+    (pump-h1 dest)))
+
+(defn pump-h1 [(dest : Arena @ Region)] : I32
   (let [fd (slot-get 4)
         gen (slot-get 10)]
     (if (< fd 0)
@@ -4497,6 +4587,7 @@
 (defn banner [] : String
   (cond
     ((= (slot-get 12) 1) "PELLEGRINO v1 [https: ended without close_notify, may be truncated]   :=URL  esc=quit   ")
+    ((= (slot-get 12) 2) "PELLEGRINO v1 [HTTP/2: the response was cut short, may be truncated]   :=URL  esc=quit   ")
     ((and (= (slot-get 6) 1) (= (url-https? (cururl-get)) 1)) "PELLEGRINO v1 [https]   :=go to URL   esc=quit   ")
     (true "PELLEGRINO v1   :=go to URL   esc=quit   ")))
 
@@ -5421,7 +5512,7 @@
 ;; ---- embed-nav API (v1.14): PELLEGRINO as a REAL embedded browser ----
 ;; Unlike embed-* above (host-supplied static page, never navigates), this surface actually navigates:
 ;; embed-nav-start dispatches a real fetch through the exact same machinery the standalone CLI's own
-;; frame-loop uses (start-nav -> nav-dispatch -> open-conn/h3-begin, so TLS and HTTP/3 are included, not
+;; frame-loop uses (start-nav -> nav-dispatch -> open-conn/h3-begin, so TLS, HTTP/2 and HTTP/3 are included, not
 ;; reimplemented), and embed-nav-step pumps that fetch forward one frame at a time (pump-h3, pump-net,
 ;; css-pump, img-pump, pump-static -- lifted straight from frame-loop's own loop body) and draws
 ;; PELLEGRINO's OWN internal page/stream buffer via cur-page/cur-end (not the page/n the host passes in --

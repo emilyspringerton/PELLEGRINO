@@ -26,6 +26,9 @@
 #                                      first pass has only the inline rules); when they land the whole page is
 #                                      restyled (layout shift); @media, var(), selectors, !important; hostile
 #                                      sheets (huge, cyclic, malformed, junk, missing, refused) never crash it
+#  25-31. HTTP/2                  negotiated by ALPN and streamed into the page; redirects; leaving a live stream;
+#                                      falling back to HTTP/1.0 when h2 fails before the head, marking the page when it
+#                                      fails after; what stays on HTTP/1.0 (POST, css, img); certificates as strict as ever
 #  14. bundle beside the exe           (Windows/Wine only: PELLEGRINO_WINE + PELLEGRINO_EXE_DIR) cacert.pem next
 #                                      to the exe is found even when its directory is not ANSI-representable
 set -euo pipefail
@@ -401,6 +404,77 @@ if python3 -c "import aioquic" 2>/dev/null; then
   for n in "alt-svc: h3 port $DEADPORT" "h3: connecting localhost:$DEADPORT" "h3 FAILED status=-6" "falling back to TCP+TLS" "http status=200" "clean exit"; do need "$n"; done
 else
   echo "== 21-24. HTTP/3 SKIPPED: python3 aioquic is not importable (pip install aioquic)"
+fi
+
+H2SRV="$HERE/smoke_h2_server.py"
+[ -f "$H2SRV" ] || H2SRV="${TEST_SRCDIR:-}/${TEST_WORKSPACE:-_main}/tests/smoke_h2_server.py"
+if python3 -c "import h2" 2>/dev/null; then
+  h2serve() { python3 "$H2SRV" "$@" & PIDS+=($!); wait_port "$1"; }
+  asked() { grep -q -x -- "$1" proto.log || { echo "FAIL: the server never saw '$1'"; cat proto.log pellegrino.log; exit 1; }; }
+  H2PORT=$(free_port)
+  h2serve "$H2PORT" www good.pem good.key "$WORK/proto.log"
+  H2="https://localhost:$H2PORT"
+
+  echo "== 25. https:// speaks HTTP/2 to a server that has it"
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/index.html#part"
+  for n in "tls TLSv1" "connected (h2); fd=" "http status=200" "h2 ok; body bytes=$(wc -c < www/index.html)" "stream closed; bytes=" "clean exit"; do need "$n"; done
+  absent "h2 FAILED"; absent "truncated"
+  asked "h2 GET /index.html"   # and the #fragment stayed here
+  python3 -c "print('<p>' + 'x' * 5000000 + '</p>')" > www/huge.html   # several flow-control windows
+  for f in big huge; do
+    SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/$f.html"
+    need "h2 ok; body bytes=$(wc -c < www/$f.html)"
+  done
+
+  echo "== 26. HTTP/2: redirects, and leaving a page that is still streaming"
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/old"
+  for n in "http status=301" "navigate $H2/index.html" "http status=200" "h2 ok; body bytes=" "clean exit"; do need "$n"; done
+  absent "h2 FAILED"
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/hang $H2/index.html"
+  for n in "navigation closes live stream" "h2 ok; body bytes=" "clean exit"; do need "$n"; done
+  absent "h2 FAILED"   # the page that was left is not an error, and its status came in while it was still open
+  [ "$(grep -c 'http status=200' pellegrino.log)" -eq 2 ] || { echo "FAIL: expected both pages to start"; cat pellegrino.log; exit 1; }
+
+  echo "== 27. HTTP/2 that fails before the head falls back to HTTP/1.0, once"
+  for u in h1only:-7:13 garbage:-5:6 forge:-5:9; do
+    IFS=: read -r path st code <<< "$u"
+    printf '<p>the same page, the old way</p>\n' > "www/$path"
+    SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/$path"
+    for n in "connected (h2); fd=" "h2 FAILED status=$st" "h2: error code=$code" "h2: falling back to HTTP/1.0" "http status=200" "clean exit"; do need "$n"; done
+    asked "h2 GET /$path"; asked "h1 GET /$path "
+    [ "$(grep -c '^connected' pellegrino.log)" -eq 2 ] || { echo "FAIL: $path took more than one retry"; cat pellegrino.log; exit 1; }
+    absent "truncated"; absent "stolen"
+  done
+
+  echo "== 28. HTTP/2 cut off in the middle keeps the page and marks it"
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/cut"
+  for n in "http status=200" "h2 FAILED status=-4" "h2: response cut short" "stream closed; bytes=" "clean exit"; do need "$n"; done
+  absent "falling back"   # it was already on the glass
+
+  echo "== 29. a POST, a stylesheet and an image stay on HTTP/1.0"
+  printf '<link rel="stylesheet" href="/imp.css"><p class="box">styled</p><img src="/red.png" alt="red">\n' > www/h2subs.html
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/h2subs.html"
+  for n in "h2 ok; body bytes=" "css: loaded 44 bytes $H2/imp.css" "img: loaded $H2/red.png 20" "clean exit"; do need "$n"; done
+  asked "h2 GET /h2subs.html"; asked "h1 GET /imp.css "; asked "h1 GET /red.png "
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-form=$H2/form_post.html"
+  need "form: POST $H2/submit"
+  asked "h1 POST /submit p=xhello+world+%26+co&h=a+b"
+
+  echo "== 30. HTTP/2 does not soften certificate checks"
+  SSL_CERT_FILE="$WORK/other.pem" run "--smoke-url=$H2/index.html"
+  for n in "tls FAILED: certificate rejected" "clean exit"; do need "$n"; done
+  absent "http status="; absent "connected"
+  if grep '^ERROR' proto.log; then echo "FAIL: hyper-h2 objected to what the client sent"; exit 1; fi
+
+  if python3 -c "import aioquic" 2>/dev/null; then
+    echo "== 31. Alt-Svc in an HTTP/2 response moves the next visit to HTTP/3"
+    H2AS=$(free_port)
+    h2serve "$H2AS" www good.pem good.key "$WORK/proto31.log" --alt-svc "h3=\":$H3PORT\"; ma=86400"
+    SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=https://localhost:$H2AS/index.html https://localhost:$H2AS/index.html"
+    for n in "h2 ok; body bytes=" "alt-svc: h3 port $H3PORT" "h3 ok; bytes=" "clean exit"; do need "$n"; done
+  fi
+else
+  echo "== 25-31. HTTP/2 SKIPPED: python3 h2 is not importable (pip install h2)"
 fi
 
 if [ -n "${PELLEGRINO_WINE:-}" ] && [ -d "${PELLEGRINO_EXE_DIR:-/nonexistent}" ]; then

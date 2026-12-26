@@ -44,6 +44,18 @@ A web browser and terminal shell stripped to essentials: no defensive layers, no
   a Linux bundle (binary + bundled libSDL2 + `cacert.pem` + `RUN.sh`) and a flat Windows zip
   (`pellegrino.exe` + `SDL2.dll` + `cacert.pem` + `RUN.bat`), plus a deterministic CONSTRUCT source snapshot.
 
+- **HTTP/2 (v1.15):** every `https://` page is offered HTTP/2 (ALPN) and the server decides; nothing to type or turn on.
+  The frame codec, HPACK (static + dynamic table, Huffman decode) and the client are PARENA (`net/h2_wire`,
+  `net/h2_client`) on the same verified mbedTLS stream, with no heap (static regions). It **streams**: the head and then
+  every DATA frame go to the page the moment they are whole, so words pour in as they do over HTTP/1. If h2 fails before
+  the response head, the page is fetched again over HTTP/1.0, once; if it fails after, what arrived stays and the status bar
+  says it was cut short. Verified in the smoke suite against hyper-h2 (large bodies over several flow-control windows,
+  redirects, leaving a live stream, `HTTP_1_1_REQUIRED`, junk, a forged header, a cut connection, bad certificates, Alt-Svc
+  to HTTP/3) and by hand against Go's `net/http`. **Limits:** **one stream per connection, so nothing is multiplexed
+  yet**; GET only (POST uses HTTP/1.0); images and stylesheets still open their own HTTP/1.0 connections; no server push;
+  `Content-Length` is not checked against the body; body capped by the 16 MiB page buffer. **Not** tried against live
+  internet servers, and the Windows build compiles with it but has **not** been run with it yet.
+
 - **HTTP/3 over QUIC (v1.13):** `pellegrino h3://host/path` (or `:` then an `h3://` URL) fetches over QUIC v1 + TLS 1.3 + HTTP/3,
   and plain `https://` is **upgraded automatically** once a response from that origin advertises
   `Alt-Svc: h3=":port"`; any HTTP/3 failure (UDP blocked, no listener, bad handshake) falls back to TCP+TLS without
@@ -144,8 +156,8 @@ A web browser and terminal shell stripped to essentials: no defensive layers, no
   `<q>` nesting quote styles, `<ruby>`, `<dialog>` modality.
 
 **Not built yet** (see [NORTHSTAR.md](NORTHSTAR.md))
-- HTTP/1.0 only over TCP (no chunked/keep-alive/compression), HTTP/2 (HTTP/3 above is built; its limits are listed
-  there), other image formats, fonts beyond the embedded bitmap
+- Several HTTP/2 streams at once (page, stylesheets and images down one connection); HTTP/1 is 1.0 only (no
+  chunked/keep-alive/compression); other image formats, fonts beyond the embedded bitmap
   font. DNS, connect and the TLS handshake are blocking (5 s connect timeout, 10 s handshake cap), so the
   window does not repaint while one is in flight. No session resumption, no OCSP/CRL revocation checks.
 - The Windows exe is verified under Wine (winsock, bcrypt entropy, mbedTLS static heap all exercised), not
