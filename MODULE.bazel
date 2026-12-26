@@ -14,7 +14,7 @@ bazel_dep(name = "parena", version = "0.0.0")
 git_override(
     module_name = "parena",
     remote = "https://github.com/emilyspringerton/PARENA.git",
-    commit = "ad3640e6bacb774fc44f1a2e1a4d7c47707a8484",
+    commit = "1cede43d143c7adb622a0fc05a9e4494bea3dd99",
 )
 
 # mbedTLS (TLS client for https://), built from source so it can allocate from a static buffer (NO MALLOC).

@@ -4,6 +4,7 @@
   smoke_h3_server.py PORT ROOT CERT KEY
 
 Serves files under ROOT over HTTP/3 (any 404 is a 404 with a short body). /old answers 301 -> /index.html.
+/forge answers 301 with no location, but a header value that contains "\\nlocation: /stolen.html".
 Binds the IPv6 wildcard (dual-stack) so both ::1 and 127.0.0.1 reach it. Prints READY when listening.
 """
 import asyncio, mimetypes, os, sys
@@ -26,6 +27,9 @@ class Srv(QuicConnectionProtocol):
                 path = h.get(b":path", b"/").decode().split("?")[0]
                 if path == "/old":
                     self.h3.send_headers(e.stream_id, [(b":status", b"301"), (b"location", b"/index.html")])
+                    self.h3.send_data(e.stream_id, b"", end_stream=True)
+                elif path == "/forge":
+                    self.h3.send_headers(e.stream_id, [(b":status", b"301"), (b"x-a", b"b\nlocation: /stolen.html")])
                     self.h3.send_data(e.stream_id, b"", end_stream=True)
                 else:
                     fp = os.path.normpath(os.path.join(ROOT, path.lstrip("/") or "index.html"))

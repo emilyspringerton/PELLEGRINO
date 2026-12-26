@@ -387,6 +387,11 @@ if python3 -c "import aioquic" 2>/dev/null; then
   for n in "h3 FAILED status=-6" "clean exit"; do need "$n"; done
   [ $((T1 - T0)) -le 8 ] || { echo "FAIL: refused UDP port took $((T1 - T0)) s"; cat pellegrino.log; exit 1; }
 
+  echo "== 22d. h3://: a header value cannot forge another header"
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=h3://localhost:$H3PORT/forge"
+  for n in "h3 FAILED status=-5" "clean exit"; do need "$n"; done
+  absent "stolen"
+
   echo "== 23. Alt-Svc: https:// is upgraded to HTTP/3 after a response advertises it"
   ASPORT=$(free_port)
   serve "$ASPORT" www good.pem good.key --alt-svc "h3=\":$H3PORT\"; ma=86400"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-26 (HTTP/3: forged headers refused)
+- **Security fix.** Over HTTP/3 a CR or LF inside a header value was read back as another header line, so a server that echoes
+  input into a header could be made to send this browser a `location` it never wrote (v0.20.0 and before follow it). Such a
+  response is now refused: `h3://` shows the error page, an Alt-Svc upgrade falls back to TCP+TLS. HTTP/2 always refused it.
+  The fix is PARENA's (`net/h3_wire`), hence the new pin. Smoke section 22d fails on v0.20.0.
+- README: the Windows exe has now been run with HTTP/2 (CI's Wine job, v0.20.0).
+
 ## 2026-12-26 (v1.15 -- HTTP/2)
 - **HTTP/2.** Every `https://` page GET offers h2 through ALPN; if the server takes it, PARENA's new `net/h2_client` fetches
   the page over the same verified TLS stream and writes it into the page buffer as it lands (HTTP/1.1-shaped head, then each

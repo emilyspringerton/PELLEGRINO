@@ -54,7 +54,7 @@ A web browser and terminal shell stripped to essentials: no defensive layers, no
   to HTTP/3) and by hand against Go's `net/http`. **Limits:** **one stream per connection, so nothing is multiplexed
   yet**; GET only (POST uses HTTP/1.0); images and stylesheets still open their own HTTP/1.0 connections; no server push;
   `Content-Length` is not checked against the body; body capped by the 16 MiB page buffer. **Not** tried against live
-  internet servers, and the Windows build compiles with it but has **not** been run with it yet.
+  internet servers. The Windows exe passes the HTTP/2 smoke sections under Wine in CI; not run on real Windows.
 
 - **HTTP/3 over QUIC (v1.13):** `pellegrino h3://host/path` (or `:` then an `h3://` URL) fetches over QUIC v1 + TLS 1.3 + HTTP/3,
   and plain `https://` is **upgraded automatically** once a response from that origin advertises
