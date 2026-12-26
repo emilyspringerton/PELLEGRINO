@@ -4092,12 +4092,18 @@
 ;; painting are the HTTP/1 ones and words still pour in as they land.
 ;; Everything at once: a stylesheet or <img> of the page's own origin is asked for on the SAME connection as soon as
 ;; its tag has been laid out, up to six beside the page, while the page itself is still streaming. Each arrives in a
-;; stream bank of its own. The connection outlives the page's stream until nothing is left to ask for.
+;; stream bank of its own.
+;; The next page: the connection stays open when the page has all it wants, and a navigation (link, address bar, form,
+;; redirect) to the same origin goes out on it with no new TCP or TLS handshake; what the old page still had running is
+;; cancelled. It is closed by a navigation elsewhere, by a POST or HTTP/3, by the server, or when something on the page
+;; needs HTTP/1.0 (one TLS session). A kept connection may have died without a word, so a PING goes with the request: when
+;; nothing at all arrives for ~3 s, or the connection ends before the head, the page is asked for on a new one.
 ;;   slot 4012   the open HTTP/2 connection's fd + 1, 0 = none (slot 4 is the same fd while the PAGE is streaming)
 ;;   slot 4013   1 = this navigation has given up on HTTP/2: its next connection offers no ALPN
 ;;   slot 4014   frames in a row with nothing running and nothing to ask    4015  frames since anything arrived
 ;;   slot 4016/4017   bit k = image k / sheet k is not for HTTP/2 (another origin, or h2 did not deliver it)
 ;;   slot 4018   the most streams at once on this page (logged when it grows)
+;;   slot 4019   this page went out on a kept connection: 1 = and nothing has arrived since, 2 = it is alive; 0 = a new one
 ;;   slot 4040+2s, 4041+2s   what stream s (1..6) carries: 0 nothing, 1 an image, 2 a sheet; and its index
 ;; The page failing before its head: one retry over HTTP/1.0 (only ever a GET, so asking twice is safe). Failing after
 ;; it: what came is kept and marked cut short (slot 12 = 2) -- END_STREAM, not the end of the connection, says a
@@ -4125,6 +4131,7 @@
         (slot-set 4 fd)
         (slot-set 4012 (+ fd 1))
         (slot-set 4015 0)
+        (slot-set 4019 0)
         (pg-log-n "connected (h2); fd=" fd dest)
         0)))
 
@@ -4133,13 +4140,32 @@
     (h2-begin-page fd host path dest)
     (send-request fd host path dest)))
 
-(defn open-tls [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
+;; the page goes out on the connection the last one left open. 1 = asked
+(defn h2-again [(host : String @ Region) (path : String @ Region) (dest : Arena @ Region)] : I32
+  (if (< (h2-next-page! host (path-sans-fragment path dest) "PELLEGRINO/v1" "text/html,text/plain,*/*" dest) 0)
+    0
+    (do (slot-set 6 1)
+        (slot-set 4 (- (slot-get 4012) 1))
+        (slot-set 4015 0)
+        (slot-set 4019 1)
+        (pg-log-n "h2: same connection again; fd=" (slot-get 4) dest)
+        1)))
+
+(defn open-tls-new [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
                 (dest : Arena @ Region)] : I32
   (let [fd (page-connect-tls host port)]
     (if (< fd 0)
       (tls-failed dest)
       (do (log-tls fd dest)
           (tls-request fd (host-header host port url dest) path dest)))))
+
+;; slot 4012 is still set here only when h2-leave found the kept connection good for this url
+(defn open-tls [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
+                (dest : Arena @ Region)] : I32
+  (if (and (> (slot-get 4012) 0) (= (h2-again (host-header host port url dest) path dest) 1))
+    0
+    (let [bye (h2-hang-up)]
+      (open-tls-new host port path url dest))))
 
 (defn open-plain [(host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region)
                   (dest : Arena @ Region)] : I32
@@ -4345,14 +4371,31 @@
           cl (stream-close fd)]
       (slot-set 4012 0))))
 
-;; leaving the page: nothing it asked for matters any more
+;; nothing the page asked for matters any more
 (defn h2-forget [] : I32
-  (do (h2-hang-up)
-      (loop [s 1] (if (> s 6) 0 (do (slot-set (+ 4040 (* s 2)) 0) (recur (+ s 1)))))
+  (do (loop [s 1] (if (> s 6) 0 (do (slot-set (+ 4040 (* s 2)) 0) (recur (+ s 1)))))
       (slot-set 4016 0)
       (slot-set 4017 0)
       (slot-set 4018 0)
+      (slot-set 4019 0)
       (slot-set 4014 0)))
+
+;; Can the connection of the page being left (its url is still the current one) take the next page? Not a POST, not
+;; something that goes over HTTP/3.
+(defn h2-keep? [(url : String @ Region) (dest : Arena @ Region)] : I32
+  (if (or (= (slot-get 4012) 0) (or (= (slot-get 1095) 1) (= (h2-can-request) 0)))
+    0
+    (if (= (h3-wanted? url dest) 1) 0 (same-origin? url dest))))
+
+(defn h2-cancel-page [(dest : Arena @ Region)] : I32
+  (if (< (slot-get 4) 0)
+    0
+    (do (pg-log-n "navigation cancels live stream; fd=" (slot-get 4) dest)
+        (slot-set 4 -1))))
+
+(defn h2-leave [(url : String @ Region) (dest : Arena @ Region)] : I32
+  (let [f (h2-forget)]
+    (if (= (h2-keep? url dest) 1) (h2-cancel-page dest) (h2-hang-up))))
 
 (defn drop-conn [(dest : Arena @ Region)] : I32
   (if (>= (slot-get 4) 0)
@@ -4372,11 +4415,11 @@
 
 (defn start-nav [(url : String @ Region) (dest : Arena @ Region)] : I32
   (do
-    (h2-forget)
+    (slot-set 4011 (h3-scheme? url))
+    (h2-leave (nav-url url dest) dest)
     (drop-conn dest)
     (h3-abort)
     (slot-set 4013 0)
-    (slot-set 4011 (h3-scheme? url))
     (stream-reset)
     (css-abort)
     (img-reset)
@@ -4525,6 +4568,18 @@
       (pg-log "h2: falling back to HTTP/1.0")
       (open-conn (cururl-get) dest)))
 
+;; a kept connection that was not there any more says nothing about the server: same request, new connection, h2 again
+(defn h2-reconnect [(dest : Arena @ Region)] : I32
+  (do (h2-hang-up)
+      (slot-set 4 -1)
+      (slot-set 4019 0)
+      (stream-reset)
+      (pg-log "h2: the kept connection was gone; connecting again")
+      (open-conn (cururl-get) dest)))
+
+(defn h2-no-head [(dest : Arena @ Region)] : I32
+  (if (and (> (slot-get 4019) 0) (= (h2-can-request) 0)) (h2-reconnect dest) (h2-fall-back dest)))
+
 (defn h2-cut-short [(dest : Arena @ Region)] : I32
   (do (slot-set 12 2)
       (pg-log "h2: response cut short -- page may be truncated")
@@ -4533,7 +4588,7 @@
 (defn h2-failed [(st : I32) (dest : Arena @ Region)] : I32
   (do (pg-log-n "h2 FAILED status=" st dest)
       (pg-log-n "h2: error code=" (if (< (h2-conn-status) 0) (h2-error-code) (h2-stream-error 0)) dest)
-      (if (= (h2-http-status 0) 0) (h2-fall-back dest) (h2-cut-short dest))))
+      (if (= (h2-http-status 0) 0) (h2-no-head dest) (h2-cut-short dest))))
 
 (defn h2-page-ok [(dest : Arena @ Region)] : I32
   (do (pg-log-n "h2 ok; body bytes=" (h2-body-len 0) dest)
@@ -4559,12 +4614,20 @@
       (let [n (h2-pump! fd)]
         (recur (+ k 1) n (if (= n 1) 1 any))))))
 
-(defn pump-h2 [(fd : I32) (dest : Arena @ Region)] : I32
-  (let [gen (slot-get 10)
-        before (stream-len)
-        r (h2-read fd)
-        same (if (>= (slot-get 4) 0) (h2-page before gen dest) 1)]
+;; after a read on a kept connection: something came = it is alive; nothing for ~3 s, not even the PING's answer = it is not
+(defn h2-dead? [] : I32
+  (if (= (slot-get 4019) 1)
+    (if (= (slot-get 4015) 0) (* 0 (slot-set 4019 2)) (if (> (slot-get 4015) 375) 1 0))
+    0))
+
+(defn pump-h2-live [(before : I32) (dest : Arena @ Region)] : I32
+  (let [same (if (>= (slot-get 4) 0) (h2-page before (slot-get 10) dest) 1)]
     (if (and (= same 1) (> (slot-get 4012) 0)) (h2-subs dest) 0)))
+
+(defn pump-h2 [(fd : I32) (dest : Arena @ Region)] : I32
+  (let [before (stream-len)
+        r (h2-read fd)]
+    (if (= (h2-dead?) 1) (h2-reconnect dest) (pump-h2-live before dest))))
 
 ;; pull whatever has landed (a bounded amount per frame so the window stays responsive)
 (defn pump-net [(dest : Arena @ Region)] : I32
@@ -5383,14 +5446,26 @@
             (recur (+ s 1)))))
       (h2-hang-up)))
 
-;; When to let go of the connection. The page is done and nothing is under way: after a few quiet frames (the last
-;; paint may still find an <img>), or, with something queued that the server keeps refusing to take, after a second.
+;; something is queued that has to go over HTTP/1.0
+(defn h1-queued [] : I32
+  (if (or (>= (img-next) 0) (>= (css-next) 0)) 1 0))
+
+(defn h2-part [(why : String @ Region)] : I32
+  (do (pg-log why) (h2-hang-up)))
+
+;; When to let go of the connection, the page being done and nothing under way. At once when it is over or the server
+;; has said goodbye; after a few quiet frames (the last paint may still find an <img>) when something is waiting for
+;; HTTP/1.0; after a second when the server keeps refusing what is queued for it. Otherwise it is kept for the next page.
 (defn h2-rest [(dest : Arena @ Region)] : I32
   (if (> (h2-carrying 1) 0)
     (if (> (slot-get 4015) 700) (h2-give-up dest) 0)
     (let [quiet (slot-set 4014 (+ (slot-get 4014) 1))
           queued (if (or (>= (h2-queued 1) 0) (>= (h2-queued 2) 0)) 1 0)]
-      (if (or (< (h2-conn-status) 0) (> quiet (if (= queued 1) 125 5))) (h2-hang-up) 0))))
+      (cond
+        ((= (h2-can-request) 0) (h2-part "h2: connection closed by the server"))
+        ((and (= queued 1) (> quiet 125)) (h2-hang-up))
+        ((and (= queued 0) (and (> quiet 5) (= (h1-queued) 1))) (h2-hang-up))
+        (true 0)))))
 
 ;; once per frame while the connection is open: take in one response that has ended (an image is decoded in this
 ;; frame), ask for what has been found since, sheets before images, and see whether that was all

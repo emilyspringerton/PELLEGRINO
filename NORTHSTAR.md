@@ -87,10 +87,10 @@ once" feeling):
 2. **TLS** — **built** (v0.4): `net/stream`'s TLS half over mbedTLS 3.6 (TLS 1.3 + 1.2), always-verified chain + hostname,
    static-heap so the no-malloc rule holds. Needed because real HTTP/2 and HTTP/3 are TLS-only in practice. ALPN is
    built too (v1.15); mbedTLS cannot do QUIC, so HTTP/3 has its own TLS answer.
-3. **HTTP/2** — **built (v1.16)**: frame codec, HPACK, flow control and a streaming client in PARENA, offered on every `https://`
+3. **HTTP/2** — **built (v1.16, v1.17)**: frame codec, HPACK, flow control and a streaming client in PARENA, offered on every `https://`
    page; the page, its stylesheets and its images interleave on one connection while the page is still arriving. The first true
-   multiplexed page load. Still open: keeping the connection for the next page, and showing the streams on the glass (2b's
-   visualizer).
+   multiplexed page load. The connection is kept for the next page of the same origin. Still open: showing the streams on the
+   glass (2b's visualizer).
 4. **HTTP/3 over QUIC** — **built (v1.13)**: QUIC v1 transport + TLS 1.3 in PARENA over `net/udp`-style
    binary-safe datagrams, HTTP/3 framing + QPACK; independent streams, no head-of-line blocking. Verified against
    aioquic and live servers; limits (one connection, GET only, static QPACK, no congestion control) in README.md.

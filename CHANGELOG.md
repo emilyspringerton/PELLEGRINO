@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-26 (v1.17 -- the connection stays open)
+- **The next page of the same site goes out on the connection the last one used**: links, address bar, GET forms and redirects,
+  with no new TCP or TLS handshake. What the page being left still had running is cancelled on the server, not just ignored.
+- The connection is closed by a navigation to another origin, a POST, an HTTP/3 upgrade, the server, or when the page has
+  something to fetch over HTTP/1.0 (another origin's image or sheet: there is one TLS session).
+- A kept connection that turns out to be gone costs one retry on a new HTTP/2 connection, not a fall back to HTTP/1.0. If it
+  died without a word, that takes about 3 s; a server that is merely slow answers the PING sent along and is waited for.
+- Log: `h2: same connection again`, `h2: connection closed by the server`, `navigation cancels live stream`. Slot 4019.
+- Tests: smoke sections 29e and 29f. By hand, being too slow for the suite: the silent connection and the slow server.
+
 ## 2026-12-26 (v1.16 -- everything at once)
 - **HTTP/2 multiplexing.** The page, its stylesheets and its images arrive interleaved on one connection. A same-origin
   `<link rel=stylesheet>`, `@import` or `<img>` is asked for as soon as it is laid out, up to six at a time beside the page and

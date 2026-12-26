@@ -437,7 +437,7 @@ if python3 -c "import h2" 2>/dev/null; then
   for n in "http status=301" "navigate $H2/index.html" "http status=200" "h2 ok; body bytes=" "clean exit"; do need "$n"; done
   absent "h2 FAILED"
   SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/hang $H2/index.html"
-  for n in "navigation closes live stream" "h2 ok; body bytes=" "clean exit"; do need "$n"; done
+  for n in "navigation cancels live stream" "h2 ok; body bytes=" "clean exit"; do need "$n"; done
   absent "h2 FAILED"   # the page that was left is not an error, and its status came in while it was still open
   [ "$(grep -c 'http status=200' pellegrino.log)" -eq 2 ] || { echo "FAIL: expected both pages to start"; cat pellegrino.log; exit 1; }
 
@@ -512,6 +512,38 @@ PY
   SSL_CERT_FILE="$WORK/good.pem" run "--smoke-form=$H2/form_post.html"
   need "form: POST $H2/submit"
   asked "h1 POST /submit p=xhello+world+%26+co&h=a+b"
+
+  echo "== 29e. the next page of the same site goes out on the same connection"
+  conns() { grep -c '^h2 connection' proto.log; }
+  same() { # expected connections; the run must not have used HTTP/1.0
+    [ "$(conns)" -eq "$1" ] || { echo "FAIL: $(conns) HTTP/2 connections, expected $1"; cat proto.log pellegrino.log; exit 1; }
+    if grep '^h1\|^ERROR' proto.log; then echo "FAIL: not HTTP/2 all the way"; cat pellegrino.log; exit 1; fi
+  }
+  : > proto.log; SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/h2subs.html $H2/together.html"   # address bar; both with sub-resources
+  for n in "img: loaded $H2/red.png 20" "h2: same connection again" "img: loaded $H2/m8.png 18" "clean exit"; do need "$n"; done
+  same 1; [ "$(grep -c '^tls TLSv1' pellegrino.log)" -eq 1 ] || { echo "FAIL: a second handshake"; exit 1; }
+  : > proto.log; SSL_CERT_FILE="$WORK/good.pem" run "--smoke-click=$H2/link_abs.html"                 # a link
+  for n in "link click: $H2/index.html" "h2: same connection again" "clean exit"; do need "$n"; done
+  same 1; asked "h2 GET /index.html"
+  : > proto.log; SSL_CERT_FILE="$WORK/good.pem" run "--smoke-url=$H2/old"                             # a redirect
+  for n in "http status=301" "h2: same connection again" "http status=200" "clean exit"; do need "$n"; done
+  same 1
+  : > proto.log; SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/never.html $H2/together.html"    # left in the middle
+  for n in "h2: same connection again" "h2 ok; body bytes=$(wc -c < www/together.html)" "img: loaded $H2/m8.png 18" "clean exit"; do need "$n"; done
+  same 1
+
+  echo "== 29f. ... unless it is gone, or the next page is somewhere else"
+  printf '<p>goodbye</p>\n' > www/bye.html; printf '<p>here after all</p>\n' > www/flaky.html
+  : > proto.log; SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/bye.html $H2/index.html"         # the server closed it between the pages
+  for n in "h2: connection closed by the server" "h2 ok; body bytes=$(wc -c < www/index.html)" "clean exit"; do need "$n"; done
+  absent "same connection again"; absent "FAILED"; same 2
+  : > proto.log; SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/index.html $H2/flaky.html"       # ... or just as we asked
+  for n in "h2: same connection again" "h2: the kept connection was gone; connecting again" "h2 ok; body bytes=$(wc -c < www/flaky.html)" "clean exit"; do need "$n"; done
+  absent "HTTP/1.0"; absent "truncated"; same 2
+  SSL_CERT_FILE="$WORK/good.pem" run "--smoke-nav=$H2/index.html https://localhost:$TLSPORT/index.html" # another origin
+  for n in "h2 ok; body bytes=" "connected; fd=" "clean exit"; do need "$n"; done
+  absent "same connection again"
+  [ "$(grep -c '^tls TLSv1' pellegrino.log)" -eq 2 ] || { echo "FAIL: another origin on the old connection?"; cat pellegrino.log; exit 1; }
 
   echo "== 30. HTTP/2 does not soften certificate checks"
   SSL_CERT_FILE="$WORK/other.pem" run "--smoke-url=$H2/index.html"

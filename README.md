@@ -44,19 +44,22 @@ A web browser and terminal shell stripped to essentials: no defensive layers, no
   a Linux bundle (binary + bundled libSDL2 + `cacert.pem` + `RUN.sh`) and a flat Windows zip
   (`pellegrino.exe` + `SDL2.dll` + `cacert.pem` + `RUN.bat`), plus a deterministic CONSTRUCT source snapshot.
 
-- **HTTP/2, everything at once (v1.16):** every `https://` page is offered HTTP/2 (ALPN) and the server decides; nothing to
+- **HTTP/2, everything at once (v1.16), one connection per visit (v1.17):** every `https://` page is offered HTTP/2 (ALPN) and the server decides; nothing to
   type or turn on. The page, its stylesheets and its images then share **one connection**: a `<link>` or `<img>` of the page's
   own origin is asked for as soon as its tag has been laid out, up to six beside the page, while the page is still streaming,
   and all of them arrive interleaved. Words still pour in as each DATA frame lands. The frame codec, HPACK (static + dynamic
   table, Huffman decode) and the client are PARENA (`net/h2_wire`, `net/h2_client`) on the same verified mbedTLS stream, with
   no heap (static regions, one 2 MiB buffer per sub-resource).
+  The connection then **stays open for the next page**: a link, the address bar, a GET form or a redirect to the same origin
+  goes out on it with no new TCP or TLS handshake. If the server has closed it, or it died without a word (a PING goes along
+  with the request; nothing back for about 3 s), the page is asked for on a new one.
   If h2 fails before the page's head, the page is fetched again over HTTP/1.0, once; if it fails after, what arrived stays
   and the status bar says it was cut short. A sub-resource h2 does not deliver (reset, redirected, connection lost) is fetched
   over HTTP/1.0 instead; one bad response does not disturb the others.
   Verified in the smoke suite against hyper-h2, including a page whose second half is only sent once six sub-resources have
   been asked for, and by hand against Go's `net/http`. **Limits:** GET only (POST uses HTTP/1.0); sub-resources from other
   origins still open their own HTTP/1.0 connections, and only after the page's connection is finished (one TLS session at a
-  time); the connection is not kept for the next page; no priorities (the server picks the order); no server push;
+  time), so a page that has any does not leave its connection to the next one; no priorities (the server picks the order); no server push;
   `Content-Length` is not checked against the body; page body capped by the 16 MiB page buffer, a sub-resource by 2 MiB.
   **Not** tried against live internet servers. The Windows exe passes the HTTP/2 smoke sections under Wine in CI; not run on
   real Windows.
@@ -161,7 +164,7 @@ A web browser and terminal shell stripped to essentials: no defensive layers, no
   `<q>` nesting quote styles, `<ruby>`, `<dialog>` modality.
 
 **Not built yet** (see [NORTHSTAR.md](NORTHSTAR.md))
-- Several connections at once, or one kept open for the next page; HTTP/1 is 1.0 only (no
+- Several connections at once; HTTP/1 is 1.0 only (no
   chunked/keep-alive/compression); other image formats, fonts beyond the embedded bitmap
   font. DNS, connect and the TLS handshake are blocking (5 s connect timeout, 10 s handshake cap), so the
   window does not repaint while one is in flight. No session resumption, no OCSP/CRL revocation checks.

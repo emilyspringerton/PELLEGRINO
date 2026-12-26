@@ -16,7 +16,9 @@ Responses that are under way at the same time are sent in turns, 1000 bytes each
                    it; then the rest of the page and all six in turns. A client that waits for the page before it asks,
                    or asks for one thing after the other, never gets further.
   /refused.png     RST_STREAM REFUSED_STREAM      /moved.png   302 -> /red.png      /never.png   no answer at all
-  /die.png         the whole connection is closed"""
+  /die.png         the whole connection is closed
+  /bye.html        the file, then GOAWAY and the end of the connection, as servers do with idle ones
+  /flaky.html      the file on a fresh connection; as a later request, the connection is closed without a word"""
 import mimetypes, os, socket, ssl, sys, threading, time
 import h2.config, h2.connection, h2.errors, h2.events
 
@@ -67,7 +69,7 @@ def http2(s):
     c.initiate_connection()
     s.sendall(c.data_to_send())
     todo, sending, held = [], {}, None  # requests not looked at; stream -> [bytes left, END_STREAM at the end]; a page's 2nd half
-    asked = 0
+    asked, path = 0, ""
 
     def read():
         d = s.recv(65536)
@@ -122,7 +124,7 @@ def http2(s):
                 head(sid, 302, "text/html", [("location", "/red.png")]); sending[sid] = [b"", True]
             elif path == "/never.png":
                 pass
-            elif path == "/die.png":
+            elif path == "/die.png" or (path == "/flaky.html" and asked > 1):
                 return
             elif path == "/garbage":
                 s.sendall(b"HTTP/1.1 400 what is this\r\n\r\n" * 4)
@@ -145,6 +147,11 @@ def http2(s):
             sending[held[0]] = [held[1], True]
             held = None
         if not sending or not turn():
+            if path == "/bye.html" and not sending:
+                c.close_connection()
+                s.sendall(c.data_to_send())
+                s.unwrap()
+                return
             s.sendall(c.data_to_send())
             if not read():
                 return
