@@ -27,6 +27,12 @@ parena_compile_c(
         # HTTP/2 over the same TLS stream (rung 3); h2_wire shares h3_wire's integers and Huffman code
         "@parena//stdlib:net/h2_wire.prn",
         "@parena//stdlib:net/h2_client.prn",
+        # Page scripts: the V16 JavaScript engine, its library, and the document it works on. dom.prn takes the place of
+        # v16/host.prn, and pellegrino.prn is the module v16/page that dom.prn asks for
+        "@parena//stdlib:v16/prelude.prn",
+        "@parena//stdlib:v16/domjs.prn",
+        "@parena//stdlib:v16/dom.prn",
+        "@parena//stdlib:v16/engine.prn",
     ],
 )
 

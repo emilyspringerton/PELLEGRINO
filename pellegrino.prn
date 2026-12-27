@@ -22,6 +22,8 @@
 (import image/store)
 (import bytes)
 (import image/png)
+(import v16/engine)
+(import v16/dom)
 (export pellegrino-run)
 (export embed-init)
 (export embed-open)
@@ -893,7 +895,8 @@
           x (+ (slot-get 36) (eget d 5))
           y (+ (slot-get 37) (* (- r (slot-get 34)) 18))
           w (- (eget d 7) (eget d 5))
-          a (if (>= (eget d 2) 0) (fill-rect-col ren (eget d 2) x y w h) 0)]
+          a (if (>= (eget d 2) 0) (fill-rect-col ren (eget d 2) x y w h) 0)
+          jh (js-under x y w h (xget d 5))]
       (if (> (eget d 8) 0) (bars ren d x y w h) 0))
     0))
 
@@ -1083,6 +1086,7 @@
         g2 (if (= (tget 4) 1) (draw-glyph ren c (+ px 1) py s) 0)
         u (if (and (>= hs 0) (= (slot-get 4003) 0)) (sdl2-raw-render-fill-rect ren px (+ py (- ch 1)) cw 1) 0)
         h (if (>= hs 0) (link-hit px py cw ch hs he) 0)
+        jh (if (>= i 0) (js-under px py cw ch i) 0)
         d1 (if (> (slot-get 631) 0) (sdl2-raw-render-fill-rect ren px (+ py (- ch 2)) cw 1) 0)
         d2 (if (> (slot-get 632) 0) (sdl2-raw-render-fill-rect ren px (+ py (/ ch 2)) cw 1) 0)]
     0))
@@ -2333,7 +2337,11 @@
 
 (defn sh-entry [(key : I32) (kind : I32) (parent : I32) (src : I32) (us : I32) (ue : I32)] : I32
   (let [f (sh-find key kind)]
-    (if (>= f 0) f (sh-new key kind parent src us ue))))
+    (if (>= f 0) (sh-seen f src us ue) (sh-new key kind parent src us ue))))
+
+;; a page that scripts rewrite moves the address about: note where it stands now
+(defn sh-seen [(k : I32) (src : I32) (us : I32) (ue : I32)] : I32
+  (do (if (= src 0) (do (sh-set k 7 us) (sh-set k 8 ue)) 0) k))
 
 ;; the loaded sheet whose css-store text contains pos, else -1
 (defn sh-owner [(pos : I32)] : I32
@@ -2708,7 +2716,40 @@
 
 (defn img-entry [(pos : I32)] : I32
   (let [k (img-find pos)]
-    (if (>= k 0) k (img-add pos))))
+    (if (>= k 0) k (img-again pos))))
+
+;; scripts that rewrite the page replace elements by others of the same kind: an image that was fetched already goes to
+;; the new element (+3: its address, hashed); a table entry whose element is gone may be used again
+(defn img-hash [(pos : I32)] : I32
+  (let [page (stream-buf)
+        n (stream-len)
+        ne (name-end page (+ pos 1) n)
+        te (find-in page 62 ne n)
+        s (if (< te 0) -1 (attr-start page ne te "src="))
+        e (if (< s 0) -1 (href-end page s te))]
+    (if (< e 0) 0 (hash-range page s e))))
+
+(defn img-gone [(h : I32)] : I32
+  (loop [k 0]
+    (if (>= k (slot-get 622))
+      -1
+      (if (and (= (slot-get (+ 700 (* k 4))) -2) (and (or (= h 0) (= (slot-get (+ 703 (* k 4))) h)) (< (slot-get (+ 701 (* k 4))) 3))) k (recur (+ k 1))))))
+
+(defn img-again [(pos : I32)] : I32
+  (if (not (= (slot-get 6) 1))
+    -1
+    (let [h (img-hash pos)
+          k (img-gone h)
+          full (>= (slot-get 622) 24)
+          f (if (and (< k 0) full) (img-gone 0) -1)
+          r (cond ((>= k 0) (img-move k pos)) ((>= f 0) (img-renew f pos)) (true (img-add pos)))]
+      (if (>= r 0) (do (slot-set (+ 703 (* r 4)) h) r) r))))
+
+(defn img-move [(k : I32) (pos : I32)] : I32
+  (do (slot-set (+ 700 (* k 4)) pos) k))
+
+(defn img-renew [(k : I32) (pos : I32)] : I32
+  (do (slot-set (+ 700 (* k 4)) pos) (slot-set (+ 701 (* k 4)) 0) (slot-set (+ 702 (* k 4)) -1) k))
 
 ;; integer value of a quoted attribute (width="64" / "64px"); -1 when absent
 (defn attr-int [(page : String @ Region) (ne : I32) (te : I32) (lit : String @ Region)] : I32
@@ -2912,12 +2953,16 @@
 (defn fm-eat [] : I32
   (do (slot-set 13 -1) (slot-set 14 -1) 0))
 
+;; the click is on the control being drawn (slot 621: its tag)
+(defn js-control-under [] : I32
+  (do (slot-set 4062 (slot-get 621)) 1))
+
 (defn fm-hit? [(col : I32) (w : I32)] : Bool
   (let [px (+ (slot-get 36) col)
         py (row-y (slot-get 33))
         ch (* 18 (lh (tget 3)))]
     (and (>= (slot-get 13) px) (< (slot-get 13) (+ px w))
-         (and (>= (slot-get 14) py) (< (slot-get 14) (+ py ch))))))
+         (and (>= (slot-get 14) py) (and (< (slot-get 14) (+ py ch)) (= (js-control-under) 1))))))
 
 (defn fm-rect [(col : I32) (w : I32) (bord : I32) (bg : I32)] : I32
   (let [r (slot-get 33)
@@ -2988,6 +3033,7 @@
 
 (defn fm-flip [(k : I32) (kind : I32)] : I32
   (do (fm-toggle k kind)
+      (js-toggled k)
       (fm-eat)
       (slot-set 2 1)
       0))
@@ -3092,7 +3138,7 @@
     (if (and (= r (slot-get 33)) (row-vis? r)
              (and (>= (slot-get 13) px) (< (slot-get 13) x1)
                   (and (>= (slot-get 14) py) (< (slot-get 14) (+ py ch)))))
-      (fm-trigger k)
+      (do (if (< (slot-get 4062) (fm-get k 0)) (slot-set 4062 (fm-get k 0)) 0) (fm-trigger k))
       0)))
 
 (defn fm-button-close [] : I32
@@ -3332,7 +3378,7 @@
       (recur (+ i 1)))))
 
 (defn fm-cycle [(k : I32) (cnt : I32)] : I32
-  (do (fm-set k 2 (mod (+ (fm-get k 2) 1) cnt)) (fm-eat) (slot-set 2 1) 0))
+  (do (fm-set k 2 (mod (+ (fm-get k 2) 1) cnt)) (js-toggled k) (fm-eat) (slot-set 2 1) 0))
 
 (defn sel-arrow [(col : I32) (w : I32) (r : I32) (sc : I32)] : I32
   (do (fm-ink 0) (sel-arrow-glyph col w r sc)))
@@ -3496,7 +3542,8 @@
   (let [ns (+ i 1)
         ne (name-end page ns revealed)
         te (find-in page 62 ne revealed)
-        m (slot-set 621 i)]
+        m (slot-set 621 i)
+        jr (if (= i (slot-get 4065)) (slot-set 4066 (slot-get 33)) 0)]
     (cond
       ((and (= (string/char-at page ns) 33) (= (word-eq page (+ ns 1) (+ ns 8) "doctype") 1))
        (slot-set 1660 1))
@@ -4415,6 +4462,7 @@
 
 (defn start-nav [(url : String @ Region) (dest : Arena @ Region)] : I32
   (do
+    (js-leave)
     (slot-set 4011 (h3-scheme? url))
     (h2-leave (nav-url url dest) dest)
     (drop-conn dest)
@@ -4828,7 +4876,8 @@
 (defn on-click [(x : I32) (y : I32)] : I32
   (if (= (slot-get 3) 1)
     0
-    (do (slot-set 1088 -1) (slot-set 13 x) (slot-set 14 y) (slot-set 15 -1) (slot-set 2 1) 0)))
+    (do (slot-set 1088 -1) (slot-set 13 x) (slot-set 14 y) (slot-set 15 -1) (slot-set 2 1)
+        (slot-set 4063 x) (slot-set 4064 y) (slot-set 4062 -1) (slot-set 4079 0) 0)))
 
 ;; ---- input ----
 (defn go-url [(dest : Arena @ Region)] : I32
@@ -4905,6 +4954,7 @@
     ((and (shift-held?) (= k 107)) (move-win 0 48))
     ((or (= k 1073741893) (= k 120)) (toggle-css))
     ((or (= k 1073741892) (= k 112)) (toggle-md))
+    ((= k 1073741890) (toggle-js))
     ((= k 9) (select-link (if (shift-held?) -1 1)))
     ((or (= k (key-return)) (= k 32)) (activate-link))
     ((or (= k 27) (= k 113)) 1)
@@ -4934,8 +4984,9 @@
 
 (defn on-text [(t : String @ Region)] : I32
   (cond
+    ((= (slot-get 4078) 1) (slot-set 4078 0))
     ((= (slot-get 3) 1) (type-text t))
-    ((>= (slot-get 1088) 0) (fm-type t))
+    ((>= (slot-get 1088) 0) (fm-typed t))
     ((string/str-eq? t ":") (enter-typing))
     (true 0)))
 
@@ -4949,7 +5000,8 @@
       (cond
         ((= ev 0) 0)
         ((= ev 1) 1)
-        ((= ev 2) (if (= (on-key (sdl2-raw-last-event-key) dest) 1) 1 (recur 0)))
+        ((= ev 2) (if (= (js-or-key (sdl2-raw-last-event-key) dest) 1) 1 (recur 0)))
+        ((= ev 4) (let [x (js-key-up (sdl2-raw-take-keyup) dest)] (recur 0)))
         ((= ev 3) (let [x (on-text (sdl2-raw-last-event-text dest))] (recur 0)))
         ((= ev 5) (let [x (on-click (mouse-x) (mouse-y))] (recur 0)))
         ((= ev 9) (let [x (on-wheel (sdl2-raw-last-event-wheel-delta))] (recur 0)))
@@ -5107,9 +5159,10 @@
           (true -1))))))
 
 (defn img-src-url [(k : I32) (dest : Arena @ Region)] : String
-  (let [pos (slot-get (+ 700 (* k 4)))
+  (let [pos0 (slot-get (+ 700 (* k 4)))
         page (stream-buf)
         n (stream-len)
+        pos (if (< pos0 0) n pos0)
         ns (+ pos 1)
         ne (name-end page ns n)
         te (find-in page 62 ne n)
@@ -5144,7 +5197,7 @@
       (if (= (slot-get (+ 701 (* k 4))) 0) k (recur (+ k 1))))))
 
 (defn img-pump [] : I32
-  (if (and (and (= (slot-get 6) 1) (= (slot-get 4012) 0)) (and (< (slot-get 4) 0) (and (>= (slot-get 5) 0) (= (css-busy) 0))))
+  (if (and (and (= (slot-get 6) 1) (and (= (slot-get 4012) 0) (< (slot-get 4058) 0))) (and (< (slot-get 4) 0) (and (>= (slot-get 5) 0) (= (css-busy) 0))))
     (let [k (img-next)]
       (if (< k 0)
         0
@@ -5224,6 +5277,7 @@
       0
       (let [url (sheet-url k page dest)]
         (cond
+          ((>= (slot-get 4058) 0) 0)
           ((= (string/length url) 0) (css-fail k "(no usable href)" dest))
           ((and (or (>= (slot-get 4) 0) (> (slot-get 4012) 0)) (= (url-https? url) 1)) 0)
           (true (css-open k url dest)))))))
@@ -5321,27 +5375,31 @@
 
 ;; ---- HTTP/2 sub-resources: the page's own stylesheets and images on its own connection (see the h2 header) ----
 
+;; kind: 1 an image, 2 a stylesheet, 3 a request of the page's scripts (see js-ask)
+(defn h2-bars [(kind : I32)] : I32
+  (if (= kind 3) 4081 (+ 4015 kind)))
+
 (defn h2-barred [(kind : I32) (k : I32)] : I32
-  (if (= (bit-and (shr (slot-get (+ 4015 kind)) k) 1) 1) 1 0))
+  (if (= (bit-and (shr (slot-get (h2-bars kind)) k) 1) 1) 1 0))
 
 (defn h2-bar [(kind : I32) (k : I32)] : I32
-  (slot-set (+ 4015 kind) (bit-or (slot-get (+ 4015 kind)) (shl 1 k))))
+  (slot-set (h2-bars kind) (bit-or (slot-get (h2-bars kind)) (shl 1 k))))
 
 ;; state of image / sheet k: 0 = queued, whoever comes first may fetch it
 (defn sub-state [(kind : I32) (k : I32)] : I32
-  (if (= kind 1) (slot-get (+ 701 (* k 4))) (sh-get k 1)))
+  (cond ((= kind 1) (slot-get (+ 701 (* k 4)))) ((= kind 3) (slot-get (+ 4070 (* k 4)))) (true (sh-get k 1))))
 
 (defn sub-state! [(kind : I32) (k : I32) (v : I32)] : I32
-  (if (= kind 1) (slot-set (+ 701 (* k 4)) v) (sh-set k 1 v)))
+  (cond ((= kind 1) (slot-set (+ 701 (* k 4)) v)) ((= kind 3) (slot-set (+ 4070 (* k 4)) v)) (true (sh-set k 1 v))))
 
 (defn sub-count [(kind : I32)] : I32
-  (if (= kind 1) (slot-get 622) (slot-get 1640)))
+  (cond ((= kind 1) (slot-get 622)) ((= kind 3) (if (js-on?) 2 0)) (true (slot-get 1640))))
 
 (defn sub-url [(kind : I32) (k : I32) (dest : Arena @ Region)] : String
-  (if (= kind 1) (img-src-url k dest) (sheet-url k (stream-buf) dest)))
+  (cond ((= kind 1) (img-src-url k dest)) ((= kind 3) (js-req-url k)) (true (sheet-url k (stream-buf) dest))))
 
 (defn sub-accept [(kind : I32)] : String
-  (if (= kind 1) "image/png,*/*" "text/css,*/*;q=0.1"))
+  (cond ((= kind 1) "image/png,*/*") ((= kind 3) "*/*") (true "text/css,*/*;q=0.1")))
 
 (defn same-origin? [(url : String @ Region) (dest : Arena @ Region)] : I32
   (if (and (= (url-https? url) 1) (string/str-eq? (url-origin url dest) (url-origin (cururl-get) dest))) 1 0))
@@ -5351,7 +5409,7 @@
       (slot-set (+ 4041 (* s 2)) k)
       (sub-state! kind k (if (= kind 1) 3 4))
       (slot-set 4014 0)
-      (pg-log (string/concat (if (= kind 1) "img: fetch " "css: fetch ") url dest))
+      (pg-log (string/concat (cond ((= kind 1) "img: fetch ") ((= kind 3) "js: fetch ") (true "css: fetch ")) url dest))
       (if (> (h2-running) (slot-get 4018))
         (pg-log-n "h2: streams at once=" (slot-set 4018 (h2-running)) dest)
         0)
@@ -5395,7 +5453,7 @@
 
 (defn sub-failed [(kind : I32) (k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
   (let [busy (slot-get 1641)
-        r (if (= kind 1) (img-done k -1 url dest) (css-fail k url dest))]
+        r (cond ((= kind 1) (img-done k -1 url dest)) ((= kind 3) (js-answered k 0 0)) (true (css-fail k url dest)))]
     (* 0 (slot-set 1641 busy))))
 
 ;; the selected bank holds a whole HTTP/1.1-shaped response with status 200. A sheet of our own may be on its way over
@@ -5408,9 +5466,13 @@
 (defn sub-arrived [(kind : I32) (k : I32) (s : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
   (let [old (stream-bank (h2-bank s))
         code (h2-http-status s)
-        r (if (= code 200) (sub-loaded kind k (find-hdr-end (stream-buf) (stream-len)) url dest) 0)
+        moved (and (>= code 301) (and (<= code 308) (not (= code 304))))
+        r (if (= kind 3)
+            (if moved 0 (js-answered k code (find-hdr-end (stream-buf) (stream-len))))
+            (if (= code 200) (sub-loaded kind k (find-hdr-end (stream-buf) (stream-len)) url dest) 0))
         back (stream-bank old)]
     (cond
+      ((and (= kind 3) (not moved)) 0)
       ((= code 200) 0)
       ((and (>= code 301) (<= code 308)) (h2-hand-back kind k url dest))
       (true (sub-failed kind k url dest)))))
@@ -5448,7 +5510,7 @@
 
 ;; something is queued that has to go over HTTP/1.0
 (defn h1-queued [] : I32
-  (if (or (>= (img-next) 0) (>= (css-next) 0)) 1 0))
+  (if (or (>= (img-next) 0) (or (>= (css-next) 0) (and (js-on?) (>= (js-req-next) 0)))) 1 0))
 
 (defn h2-part [(why : String @ Region)] : I32
   (do (pg-log why) (h2-hang-up)))
@@ -5460,7 +5522,7 @@
   (if (> (h2-carrying 1) 0)
     (if (> (slot-get 4015) 700) (h2-give-up dest) 0)
     (let [quiet (slot-set 4014 (+ (slot-get 4014) 1))
-          queued (if (or (>= (h2-queued 1) 0) (>= (h2-queued 2) 0)) 1 0)]
+          queued (if (or (>= (h2-queued 1) 0) (or (>= (h2-queued 2) 0) (>= (h2-queued 3) 0))) 1 0)]
       (cond
         ((= (h2-can-request) 0) (h2-part "h2: connection closed by the server"))
         ((and (= queued 1) (> quiet 125)) (h2-hang-up))
@@ -5474,6 +5536,7 @@
     (let [s (h2-carrying 2)
           t (if (> s 0) (h2-settle-sub s &mut fr) 0)
           open (if (= (h2-conn-status) 0) 1 0)
+          j (if (= open 1) (h2-fan 3 &mut fr) 0)
           a (if (= open 1) (h2-fan 2 &mut fr) 0)
           b (if (= open 1) (h2-fan 1 &mut fr) 0)]
       (if (>= (slot-get 4) 0) 0 (h2-rest &mut fr)))))
@@ -5627,7 +5690,8 @@
       (fm-go p n fpos te k dest))))
 
 (defn fm-submit [(page : String @ Region)] : I32
-  (let [k (slot-get 1096)
+  (let [ok (if (>= (slot-get 1096) 0) (js-submit) 0)
+        k (slot-get 1096)
         d (slot-set 1096 -1)]
     (if (< k 0)
       0
@@ -5649,6 +5713,9 @@
         0
         (let [x (fm-append k (string/char-at t i))] (recur (+ i 1)))))))
 
+(defn fm-typed [(t : String @ Region)] : I32
+  (do (fm-type t) (js-typed t)))
+
 (defn fm-back [] : I32
   (let [k (slot-get 1088)
         n (fm-get k 1)]
@@ -5664,9 +5731,823 @@
 (defn on-key-field [(k : I32)] : I32
   (cond
     ((= k (key-return)) (on-key-field-enter))
-    ((= k (key-backspace)) (fm-back))
+    ((= k (key-backspace)) (do (fm-back) (js-typed "")))
     ((or (= k 27) (= k 9)) (fm-unfocus))
     (true 0)))
+
+;; ===================== page scripts (v1.18): V16 with this page as its document =====================
+;; A page without scripts costs one scan of its bytes. The first <script (or on...= attribute) starts a JavaScript context
+;; in the page's own arena (js-page-arena): stdlib/v16/engine.prn, its library, and stdlib/v16/dom.prn, which reads the
+;; page source into a node tree and hands scripts the DOM. PELLEGRINO still lays out source text and nothing else: when
+;; a script changed the tree, js-sync writes the document as HTML and puts that in place of what was read of the page
+;; (what is still arriving stays behind it), and every table that is keyed by a place in the source follows its element.
+;; Leaving the page drops the arena: scripts, timers, tree, all of it.
+;; Slots: 4054 state (0 no script seen, 1 reading the page, 2 waiting for a script's file, 3 read: DOMContentLoaded has
+;; fired, 4 loaded, 5 off for this page), 4055 how far the source was scanned (state 0) or read, 4056 the script node
+;; waited for, 4057 where to go when the script is done (-1 nowhere; the address is in PageJs), 4058/4059/4060 request
+;; on its way over HTTP/1.0 (-1 none), its handle, idle frames; 4062 source position under the last click (-1), 4063/4064
+;; that click's px (-1 none), 4065/4066 source position whose row the next pass is to note (-1), the row; 4067 scroll at
+;; the last scroll event, 4068/4069 the focused field's value (hashed) when it got the focus, that field (-1); 4070+4k
+;; requests (k = 0 a script's file, 1 a fetch()): state (-1 free, 0 queued, 1 over HTTP/1.0, 4 over h2), hops, id, 1 =
+;; POST; 4078 skip the text of a key a script took, 4079 control the click toggled (+1), 4080 1 = scripts are off (F9),
+;; 4081 h2-barred bits of kind 3, 4082 a submit() (no submit event), 4083 node to focus once it is drawn (-1).
+(defstruct PageJs
+  (jnav : String @ Region)
+  (jurl0 : String @ Region)
+  (jurl1 : String @ Region)
+  (jmethod : String @ Region)
+  (jbody : String @ Region)
+  (jhref : String @ Region))
+
+(defn js-arena [] : Arena
+  #target
+  {:c (inline-c "js_page_arena()")})
+
+(defn js-arena-drop [] : I32
+  #target
+  {:c (inline-c "(arena_free_all(js_page_arena()), arena_init(js_page_arena()), 0)")})
+
+(defn js-keep-context [(m : &Js) (a : Arena @ Region)] : Unit
+  #target
+  {:c (inline-c "js_keep_put(0, m, sizeof *m, a);")})
+
+(defn js-keep-page [(p : &PageJs) (a : Arena @ Region)] : Unit
+  #target
+  {:c (inline-c "js_keep_put(2, p, sizeof *p, a);")})
+
+(defn pj [] : &PageJs
+  #target
+  {:c (inline-c "(PageJs *)*js_keep_slot(2)")})
+
+(defn js-on? [] : Bool
+  (and (>= (slot-get 4054) 1) (<= (slot-get 4054) 4)))
+
+(defn js-off [(why : String @ Region)] : I32
+  (do (js-leave)
+      (slot-set 4054 5)
+      (pg-log why)
+      0))
+
+;; forget everything about the page's scripts. Safe to call when there are none.
+(defn js-leave [] : I32
+  (do (if (>= (slot-get 4058) 0) (js-h1-drop) 0)
+      (if (js-on?) (js-arena-drop) 0)
+      (slot-set 4054 0)
+      (slot-set 4055 0)
+      (slot-set 4056 -1)
+      (slot-set 4057 -1)
+      (slot-set 4058 -1)
+      (slot-set 4062 -1)
+      (slot-set 4063 -1)
+      (slot-set 4065 -1)
+      (slot-set 4066 -1)
+      (slot-set 4067 0)
+      (slot-set 4069 -1)
+      (slot-set 4070 -1)
+      (slot-set 4074 -1)
+      (slot-set 4078 0)
+      (slot-set 4079 0)
+      (slot-set 4081 0)
+      (slot-set 4082 0)
+      (slot-set 4083 -1)))
+
+(defn js-h1-drop [] : I32
+  (let [old (stream-bank 1)
+        c (stream-close (slot-get 4059))]
+    (stream-bank old)))
+
+;; ---- starting: the first thing in the source that needs a script engine
+(defn js-word? [(p : String @ Region) (i : I32) (w : String @ Region)] : Bool
+  (let [n (string/length w)]
+    (loop [k 0]
+      (if (>= k n)
+        true
+        (if (= (bit-or (string/char-at p (+ i k)) 32) (string/char-at w k)) (recur (+ k 1)) false)))))
+
+;; ` onclick=` and its like: a blank, "on", letters, `=`
+(defn js-handler-at? [(p : String @ Region) (i : I32) (e : I32)] : Bool
+  (if (js-word? p i "on")
+    (loop [k (+ i 2)]
+      (let [c (string/char-at p k)]
+        (cond
+          ((>= k e) false)
+          ((letter? c) (recur (+ k 1)))
+          (true (and (= c 61) (> k (+ i 4)))))))
+    false))
+
+(defn js-scan [(p : String @ Region) (from : I32) (e : I32)] : I32
+  (loop [i from]
+    (cond
+      ((>= (+ i 24) e) i)
+      ((and (= (string/char-at p i) 60) (js-word? p (+ i 1) "script")) -1)
+      ((and (ws? (string/char-at p i)) (js-handler-at? p (+ i 1) e)) -1)
+      (true (recur (+ i 1))))))
+
+;; the engine may use this much of the static pool (32 MiB, which images and the network share)
+(defn js-budget [] : I32 10485760)
+
+(defn js-start [] : I32
+  (let [a (js-arena)
+        m (js-new 30000000 (js-budget) (+ (js-budget) 2097152) a)
+        p {:jnav "" :jurl0 "" :jurl1 "" :jmethod "GET" :jbody "" :jhref ""}
+        old (stream-bank 0)]
+    (do (js-keep-context &m a)
+        (js-keep-page &p a)
+        (dom-new! a)
+        (js-boot! (js-of) a)
+        (slot-set 4054 1)
+        (slot-set 4055 (slot-get 5))
+        (js-prelude! (js-of) a)
+        (stream-bank old)
+        (pg-log "js: context started")
+        (js-print)
+        0)))
+
+;; has the page's source ended?
+(defn js-final? [] : Bool
+  (< (slot-get 4) 0))
+
+(defn js-watch [] : I32
+  (let [from (if (< (slot-get 4055) (slot-get 5)) (slot-get 5) (slot-get 4055))
+        r (if (>= (slot-get 5) 0) (js-scan (stream-buf) from (+ (stream-len) (if (js-final?) 24 0))) from)]
+    (if (< r 0)
+      (js-start)
+      (slot-set 4055 r))))
+
+;; ---- what scripts log goes to the browser's log, line by line
+(defn js-print [] : I32
+  (if (= (get-field (js-of) :olen) 0)
+    0
+    (with-arena [fr :region/scratch 4096]
+      (js-print-lines (get-field (js-of) :obuf) &mut fr))))
+
+(defn js-print-lines [(s : String @ Region) (dest : Arena @ Region)] : I32
+  (do
+    (loop [i 0]
+      (if (>= i (string/length s))
+        0
+        (let [e0 (find-char s 10 i)
+              e (if (< e0 0) (string/length s) e0)
+              l (pg-log (string/concat "js: " (string/substring s i (if (> (- e i) 1000) (+ i 1000) e) dest) dest))]
+          (recur (+ e 1)))))
+    (js-reset-out (js-of))
+    0))
+
+(defn js-reset-out [(m : &mut Js)] : Unit
+  #target
+  {:c (inline-c "{ m->olen = 0; m->obuf[0] = 0; }")})
+
+;; ---- calling the functions the library keeps for us (see v16/dom.js): 1 an event, 2 timers, 3 a fetch() is done, 4 the
+;; page's life. Afterwards: print, write the document back, note a dead context.
+(defn js-after [] : I32
+  (do (js-print)
+      (if (js-dead? (js-of))
+        (js-off "js: out of memory, scripts are off for this page")
+        (js-sync))))
+
+;; an event at a node: 0 when a script prevented what the browser does by itself
+(defn js-event [(type : String @ Region) (node : I32) (x : I32) (y : I32) (text : String @ Region)] : I32
+  (if (js-on?)
+    (let [m (js-of)
+          a (js-arena)
+          b (js-begin-call! m 1)]
+      (if b (js-event-go m type node x y text a) 1))
+    1))
+
+(defn js-event-go [(m : &mut Js) (type : String @ Region) (node : I32) (x : I32) (y : I32) (text : String @ Region) (a : Arena @ Region)] : I32
+  (do
+    (push-str! m (string/substring type 0 (string/length type) a))
+    (push-num! m (to-f64 node))
+    (push-num! m (to-f64 x))
+    (push-num! m (to-f64 y))
+    (push-str! m (string/substring text 0 (string/length text) a))
+    (js-event-end m (js-call! m 5 a))))
+
+(defn js-event-end [(m : &mut Js) (ok : Bool)] : I32
+  (let [r (if (and ok (= (js-answer-num m) 0)) 0 1)]
+    (do (js-after) r)))
+
+(defn js-answer-num [(m : &Js)] : I32
+  (if (= (top-tag m) 3) (f64-to-i32 (top-val m)) 1))
+
+;; page life: what 0 a <script> that was read (text: its file's, have 0 none yet, 1 here it is, 2 there is none), 1 the page
+;; is read, 2 all is loaded. The answer: the address of the file to get first, "" none
+(defn js-life [(what : I32) (node : I32) (have : I32) (text : String @ Region)] : String @ Region
+  (if (js-begin-call! (js-of) 4)
+    (js-life-go (js-of) what node have text (js-arena))
+    ""))
+
+(defn js-life-go [(m : &mut Js) (what : I32) (node : I32) (have : I32) (text : String @ Region) (a : Arena @ Region)] : String @ Region
+  (do
+    (push-num! m (to-f64 what))
+    (push-num! m (to-f64 node))
+    (cond
+      ((= have 1) (push-str! m text))
+      ((= have 0) (push! m 1 0.0))
+      (true (push-undef! m)))
+    (if (and (js-call! m 3 a) (= (top-tag m) 4)) (str-val m (top-val m)) "")))
+
+;; ---- reading the page: up to each script, which runs before what is behind it is read
+(defn js-read [] : I32
+  (loop [n 0]
+    (if (or (not (= (slot-get 4054) 1)) (> n 200))
+      0
+      (let [old (stream-bank 0)
+            p (dom-feed! (stream-buf) (slot-get 4055) (stream-len) (js-final?) (js-arena))
+            s (slot-set 4055 p)
+            node (dom-ready-script)
+            big (too-big? (js-arena) (get-field (js-of) :cap))
+            r (cond
+                (big (js-off "js: the page is too large, scripts are off for it"))
+                ((>= node 0) (js-script node))
+                ((and (js-final?) (>= p (stream-len))) (js-read-done))
+                (true 0))
+            b (stream-bank old)]
+        (if (< node 0) 0 (recur (+ n 1)))))))
+
+(defn js-script [(node : I32)] : I32
+  (js-script-url node (js-life 0 node 0 "")))
+
+(defn js-script-url [(node : I32) (url : String @ Region)] : I32
+  (if (= (string/length url) 0)
+    (js-after)
+    (do (js-print)
+        (slot-set 4056 node)
+        (slot-set 4054 2)
+        (js-ask 0 url "GET" "" 0)
+        0)))
+
+(defn js-read-done [] : I32
+  (do (dom-finish! (stream-len))
+      (slot-set 4054 3)
+      (js-life 1 -1 0 "")
+      (js-after)))
+
+;; images, stylesheets and scripts are in: the load event
+(defn js-load-done [] : I32
+  (if (or (= (css-busy) 1) (or (>= (img-next) 0) (or (> (h2-carrying 1) 0) (>= (slot-get 4070) 0))))
+    0
+    (do (slot-set 4054 4)
+        (js-life 2 -1 0 "")
+        (js-after))))
+
+(defn js-now [] : F64
+  #target
+  {:c (inline-c "js_now_ms()")})
+
+(defn js-tick [] : I32
+  (let [w (get-field (js-of) :wake)]
+    (if (or (< w 0.0) (> w (js-now)))
+      0
+      (if (js-begin-call! (js-of) 2) (js-ticked (js-call! (js-of) 0 (js-arena))) 0))))
+
+(defn js-ticked [(ok : Bool)] : I32
+  (js-after))
+
+;; once per frame, in front of the stylesheet and image pumps
+(defn js-pump [(dest : Arena @ Region)] : I32
+  (cond
+    ((or (= (slot-get 4054) 5) (or (= (slot-get 4080) 1) (= (slot-get 26) 1))) 0)
+    ((not (= (slot-get 6) 1)) 0)
+    ((= (slot-get 4054) 0) (js-watch))
+    (true (js-frame dest))))
+
+(defn js-frame [(dest : Arena @ Region)] : I32
+  (do (js-h1-pump dest)
+      (if (= (slot-get 4054) 1) (js-read) 0)
+      (if (= (slot-get 4054) 3) (js-load-done) 0)
+      (if (js-on?) (js-tick) 0)
+      (if (and (js-on?) (not (= (slot-get 4067) (slot-get 1)))) (js-scrolled) 0)
+      (js-go dest)))
+
+(defn js-scrolled [] : I32
+  (do (slot-set 4067 (slot-get 1))
+      (js-event "scroll" -2 0 0 "")))
+
+;; a script asked to go somewhere: now that it is over
+(defn js-go [(dest : Arena @ Region)] : I32
+  (let [kind (slot-get 4057)]
+    (if (or (< kind 0) (not (js-on?)))
+      0
+      (with-arena [fr :region/scratch 8192]
+        (js-go-to kind (string/concat (if (= kind 4) (cururl-get) (get-field (pj) :jnav)) "" &mut fr) dest)))))
+
+(defn js-go-to [(kind : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (do (slot-set 4057 -1)
+      (if (or (= kind 2) (= kind 3))
+        (do (pg-log "js: there is no history to go through") 0)
+        (if (= (has-prefix url "http") 1)
+          (go-link url dest)
+          (do (pg-log "js: not an address to go to") 0)))))
+
+;; ---- the document changed: write it back into the page source
+(defn js-sync [] : I32
+  (let [w (dom-written!)
+        old (stream-bank 0)
+        a (if (dom-dirty?) (js-rewrite (js-arena)) 0)
+        b (if (> (string/length w) 0) (js-insert w) 0)]
+    (stream-bank old)))
+
+;; document.write: behind the script that is running, so it is read next
+(defn js-insert [(w : String @ Region)] : I32
+  (let [at (slot-get 4055)
+        by (stream-splice at at w)]
+    (if (< by 0) 0 (do (js-shift at by) (slot-set 2 1) 0))))
+
+(defn js-rewrite [(a : Arena @ Region)] : I32
+  (let [n1 (js-mark-tables)
+        at (slot-get 4055)
+        html (dom-html! (js-of) (slot-get 5) a)
+        by (stream-splice (slot-get 5) at html)]
+    (if (< by -1000000000)
+      (js-off "js: the changed page does not fit, scripts are off for it")
+      (do (slot-set 4055 (+ at by))
+          (js-place-tables at by)
+          (slot-set 2 1)
+          0))))
+
+;; Tables keyed by where a tag stands. While the page is rewritten an entry holds -(node + 10) for an element that was
+;; read, or its place as it was for one that is still to be read. Afterwards: the element's new place, -2 for one that
+;; is gone.
+(defn js-mark [(slot : I32)] : I32
+  (let [pos (slot-get slot)]
+    (if (or (< pos (slot-get 5)) (>= pos (slot-get 4055)))
+      0
+      (slot-set slot (- -10 (dom-element-at pos))))))
+
+(defn js-place [(slot : I32) (at : I32) (by : I32)] : I32
+  (let [v1 (slot-get slot)]
+    (cond
+      ((<= v1 -10) (slot-set slot (js-place-of (- -10 v1))))
+      ((>= v1 at) (slot-set slot (+ v1 by)))
+      (true 0))))
+
+(defn js-place-of [(node : I32)] : I32
+  (let [p (dom-place node)] (if (< p 0) -2 p)))
+
+;; do `what` (0 mark, 1 place, 2 shift) to every slot that holds a place
+(defn js-each-place [(what : I32) (at : I32) (by : I32)] : I32
+  (do
+    (js-each what 700 4 (slot-get 622) at by)
+    (js-each what 660 2 (slot-get 638) at by)
+    (js-each what 1100 14 (slot-get 1089) at by)
+    (js-each what 1103 14 (slot-get 1089) at by)
+    (js-each-link what at by)))
+
+(defn js-one [(what : I32) (slot : I32) (at : I32) (by : I32)] : I32
+  (if (= what 0) (js-mark slot) (js-place slot at by)))
+
+(defn js-each [(what : I32) (base : I32) (step : I32) (n : I32) (at : I32) (by : I32)] : I32
+  (loop [k 0]
+    (if (>= k n)
+      0
+      (let [x (js-one what (+ base (* k step)) at by)] (recur (+ k 1))))))
+
+;; stylesheets: those a <link> asked for (an @import is keyed by its place in the sheet)
+(defn js-each-link [(what : I32) (at : I32) (by : I32)] : I32
+  (loop [k 0]
+    (if (>= k (slot-get 1640))
+      0
+      (let [x (if (= (sh-get k 5) 0) (js-one what (+ 3100 (* k 10)) at by) 0)] (recur (+ k 1))))))
+
+(defn js-mark-tables [] : I32
+  (js-each-place 0 0 0))
+
+(defn js-place-tables [(at : I32) (by : I32)] : I32
+  (do (js-each-place 1 at by)
+      (js-drop-controls)))
+
+(defn js-shift [(at : I32) (by : I32)] : I32
+  (js-each-place 2 at by))
+
+;; controls whose element is gone give their place in the table back (there are 24)
+(defn js-drop-controls [] : I32
+  (loop [k 0]
+    (if (>= k (slot-get 1089))
+      0
+      (if (= (fm-get k 0) -2)
+        (let [d (js-drop-control k (- (slot-get 1089) 1))] (recur k))
+        (recur (+ k 1))))))
+
+(defn js-drop-control [(k : I32) (last : I32)] : I32
+  (do
+    (loop [f 0] (if (>= f 14) 0 (let [c (fm-set k f (fm-get last f))] (recur (+ f 1)))))
+    (slot-set 1089 last)
+    (js-renumber 1088 k last)
+    (js-renumber 1096 k last)
+    (js-renumber 4069 k last)))
+
+(defn js-renumber [(slot : I32) (k : I32) (last : I32)] : I32
+  (let [x (slot-get slot)]
+    (cond ((= x k) (slot-set slot -1)) ((= x last) (slot-set slot k)) (true 0))))
+
+;; ---- what v16/dom.prn asks the browser (the module v16/page)
+(defn page-url [(a : Arena @ Region)] : String @ Region
+  (if (> (string/length (cururl-get)) 0) (string/concat (cururl-get) "" a) "file:///"))
+
+(defn page-go! [(url : String @ Region) (kind : I32) (a : Arena @ Region)] : Unit
+  (let [p (pj)]
+    (do
+      (set! (get-field p :jnav) (string/concat url "" a))
+      (slot-set 4057 kind)
+      unit)))
+
+;; the control whose tag is at `at`, once it has been drawn; -1
+(defn page-control-at [(at : I32)] : I32
+  (let [k (fm-find at)]
+    (if (< k 0) -1 (if (< (fm-get k 1) 0) -1 k))))
+
+(defn page-control [(at : I32) (which : I32) (a : Arena @ Region)] : String @ Region
+  (let [k (page-control-at at)
+        kind (if (< k 0) 0 (fm-get k 4))]
+    (cond
+      ((and (= which 0) (or (= kind 1) (= kind 2))) (page-control-text k a))
+      ((and (= which 1) (or (= kind 4) (= kind 5))) (if (= (fm-get k 2) 1) "1" ""))
+      ((and (= which 2) (= kind 7)) (string/i32-to-string (fm-get k 2) a))
+      (true "\x01"))))
+
+(defn page-control-text [(k : I32) (a : Arena @ Region)] : String @ Region
+  (let [n (fm-get k 1)
+        out (alloc a String 64)]
+    (do
+      (loop [i 0] (if (>= i n) 0 (let [c (page-put-byte out i (fm-ch k i))] (recur (+ i 1)))))
+      (page-put-byte out n 0)
+      out)))
+
+(defn page-put-byte [(out : String @ Region) (i : I32) (c : I32)] : I32
+  #target
+  {:c (inline-c "(out[i] = (char)c, 0)")})
+
+(defn page-set-control! [(at : I32) (which : I32) (s : String @ Region)] : Bool
+  (let [k (page-control-at at)
+        kind (if (< k 0) 0 (fm-get k 4))
+        d (slot-set 2 1)]
+    (cond
+      ((and (= which 0) (or (= kind 1) (= kind 2))) (>= (page-fill-control k s) 0))
+      ((and (= which 1) (= kind 5)) (>= (if (> (string/length s) 0) (fm-radio-on k) (fm-set k 2 0)) -1))
+      ((and (= which 1) (= kind 4)) (>= (fm-set k 2 (if (> (string/length s) 0) 1 0)) -1))
+      ((and (= which 2) (= kind 7)) (>= (fm-set k 2 (scan-int s 0 (string/length s))) -1))
+      (true false))))
+
+(defn page-fill-control [(k : I32) (s : String @ Region)] : I32
+  (let [n (string/length s)]
+    (loop [i 0 j 0]
+      (if (or (>= i n) (>= j 32))
+        (fm-set k 1 j)
+        (let [c (string/char-at s i)
+              ok (and (>= c 32) (< c 127))
+              p (if ok (fm-put k j c) 0)]
+          (recur (+ i 1) (if ok (+ j 1) j)))))))
+
+;; 0/1 the window, 2 scroll, 3 page height (px), 4 the focused control's place (-1)
+(defn page-metric [(which : I32)] : I32
+  (cond
+    ((= which 0) (slot-get 1646))
+    ((= which 1) (slot-get 1647))
+    ((= which 2) (* 18 (slot-get 1)))
+    ((= which 3) (* 18 (slot-get 1098)))
+    ((= which 4) (if (>= (slot-get 1088) 0) (fm-get (slot-get 1088) 0) -1))
+    (true 0)))
+
+;; 2 scroll to px, 4 focus a node (-1 none), 5 bring a node into view, 6 submit the form at a place
+(defn page-set-metric! [(which : I32) (x : I32)] : Unit
+  (do
+    (cond
+      ((= which 2) (scroll-to (/ x 18)))
+      ((and (= which 4) (< x 0)) (slot-set 1088 -1))
+      ((= which 4) (slot-set 4083 x))
+      ((and (= which 5) (>= x 0)) (slot-set 4065 (- -10 x)))
+      ((= which 6) (js-submit-form x))
+      (true 0))
+    (slot-set 2 1)
+    unit))
+
+(defn js-submit-form [(at : I32)] : I32
+  (loop [k 0]
+    (if (>= k (slot-get 1089))
+      (do (pg-log "js: submit() of a form without a drawn control") 0)
+      (if (= (fm-get k 3) at)
+        (do (slot-set 1096 k) (slot-set 4082 1) 0)
+        (recur (+ k 1))))))
+
+(defn page-fetch! [(id : I32) (url : String @ Region) (method : String @ Region) (body : String @ Region) (a : Arena @ Region)] : Bool
+  (if (or (= (has-prefix url "http") 0) (>= (slot-get 4074) 0))
+    false
+    (>= (js-ask 1 (string/concat url "" a) (string/concat method "" a) (string/concat body "" a) id) 0)))
+
+;; ---- requests: k 0 the file of the script that is waited for, 1 a fetch(). Over the page's HTTP/2 connection when they
+;; are of its origin (kind 3 of the sub-resources), else over HTTP/1.0 through stream bank 1, taking turns with the
+;; stylesheets.
+(defn js-ask [(k : I32) (url : String @ Region) (method : String @ Region) (body : String @ Region) (id : I32)] : I32
+  (let [p (pj)
+        get (string/str-eq? method "GET")]
+    (do
+      (if (= k 0) (set! (get-field p :jurl0) url) (set! (get-field p :jurl1) url))
+      (if (= k 1) (js-ask-more p method body) 0)
+      (slot-set (+ 4070 (* k 4)) 0)
+      (slot-set (+ 4071 (* k 4)) 0)
+      (slot-set (+ 4072 (* k 4)) id)
+      (slot-set (+ 4073 (* k 4)) (if get 0 1))
+      (slot-set 4081 (if get 0 (shl 1 k)))
+      0)))
+
+(defn js-ask-more [(p : &mut PageJs) (method : String @ Region) (body : String @ Region)] : I32
+  (do (set! (get-field p :jmethod) method)
+      (set! (get-field p :jbody) body)
+      0))
+
+(defn js-req-url [(k : I32)] : String @ Region
+  (if (= k 0) (get-field (pj) :jurl0) (get-field (pj) :jurl1)))
+
+(defn js-req-next [] : I32
+  (cond ((= (slot-get 4070) 0) 0) ((= (slot-get 4074) 0) 1) (true -1)))
+
+;; over HTTP/1.0: start the next one, or take in what has come
+(defn js-h1-pump [(dest : Arena @ Region)] : I32
+  (if (and (< (slot-get 4058) 0) (< (js-req-next) 0))
+    0
+    (with-arena [fr :region/scratch 16384]
+      (let [old (stream-bank 1)
+            r (if (< (slot-get 4058) 0) (js-h1-begin (js-req-next) &mut fr) (js-h1-receive &mut fr))
+            back (stream-bank old)]
+        r))))
+
+(defn js-h1-begin [(k : I32) (dest : Arena @ Region)] : I32
+  (let [url (js-req-url k)
+        https (= (url-https? url) 1)]
+    (cond
+      ((>= (slot-get 1641) 0) 0)
+      ((and (> (slot-get 4012) 0) (and (= (h2-barred 3 k) 0) (= (same-origin? url dest) 1))) 0)
+      ((and https (or (>= (slot-get 4) 0) (> (slot-get 4012) 0))) 0)
+      (true (js-h1-open k url dest)))))
+
+(defn js-h1-open [(k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
+  (let [host (url-host url dest)
+        port (url-port url)
+        fd (if (= (url-https? url) 1) (stream-connect-tls host port) (stream-connect host port))]
+    (if (< fd 0)
+      (js-answered k 0 0)
+      (let [rs (stream-reset)
+            snd (stream-send fd (js-request k host port (path-sans-fragment (url-path url dest) dest) url dest))]
+        (do (slot-set (+ 4070 (* k 4)) 1)
+            (slot-set 4058 k)
+            (slot-set 4059 fd)
+            (slot-set 4060 0)
+            (pg-log (string/concat "js: fetch " url dest))
+            0)))))
+
+(defn js-request [(k : I32) (host : String @ Region) (port : I32) (path : String @ Region) (url : String @ Region) (dest : Arena @ Region)] : String
+  (let [post (= (slot-get (+ 4073 (* k 4))) 1)
+        body (if post (get-field (pj) :jbody) "")
+        r1 (string/concat (string/concat (if post (get-field (pj) :jmethod) "GET") " " dest) path dest)
+        r2 (string/concat (string/concat r1 " HTTP/1.0\r\nHost: " dest) (host-header host port url dest) dest)
+        r3 (string/concat r2 "\r\nUser-Agent: PELLEGRINO/v1\r\nAccept: */*\r\nConnection: close\r\n" dest)
+        r4 (if post (string/concat (string/concat (string/concat r3 (js-body-type body) dest) (string/i32-to-string (string/length body) dest) dest) "\r\n" dest) r3)]
+    (string/concat (string/concat r4 "\r\n" dest) body dest)))
+
+(defn js-body-type [(body : String @ Region)] : String @ Region
+  (let [c (if (> (string/length body) 0) (string/char-at body 0) 0)]
+    (if (or (= c 123) (= c 91))
+      "Content-Type: application/json\r\nContent-Length: "
+      "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")))
+
+(defn js-h1-receive [(dest : Arena @ Region)] : I32
+  (let [r (css-pull (slot-get 4059))
+        idle (if (= r 0) (+ (slot-get 4060) 1) 0)
+        sv (slot-set 4060 idle)]
+    (if (or (< r 0) (> idle 1500)) (js-h1-finish dest) 0)))
+
+(defn js-h1-finish [(dest : Arena @ Region)] : I32
+  (let [k (slot-get 4058)
+        cl (stream-close (slot-get 4059))
+        z (slot-set 4058 -1)
+        he (find-hdr-end (stream-buf) (stream-len))
+        code (if (< he 0) 0 (status-code (stream-buf)))]
+    (if (and (>= code 301) (and (<= code 308) (not (= code 304))))
+      (js-h1-redirect k he dest)
+      (js-answered k code (if (< he 0) 0 he)))))
+
+(defn js-h1-redirect [(k : I32) (he : I32) (dest : Arena @ Region)] : I32
+  (let [buf (stream-buf)
+        a (find-location buf he)
+        e (if (< a 0) 0 (find-char buf 13 a))
+        url (if (< a 0) "" (resolve-from (js-req-url k) (string/substring buf a (if (< e 0) he e) dest) dest))
+        hops (slot-get (+ 4071 (* k 4)))]
+    (if (or (>= hops 4) (= (has-prefix url "http") 0))
+      (js-answered k 0 0)
+      (js-ask-again k (string/concat url "" (js-arena)) (+ hops 1)))))
+
+(defn js-ask-again [(k : I32) (url : String @ Region) (hops : I32)] : I32
+  (let [p (pj)]
+    (do
+      (if (= k 0) (set! (get-field p :jurl0) url) (set! (get-field p :jurl1) url))
+      (slot-set (+ 4070 (* k 4)) 0)
+      (slot-set (+ 4071 (* k 4)) hops)
+      (slot-set (+ 4073 (* k 4)) 0)
+      (slot-set 4081 (shl 1 k))
+      0)))
+
+;; the selected bank holds request k's whole answer, its head up to `he` (code 0: there is none)
+(defn js-answered [(k : I32) (code : I32) (he : I32)] : I32
+  (let [a (js-arena)
+        n (stream-len)
+        big (> (- n he) 4194304)
+        head (if (= code 0) "" (string/substring (stream-buf) 0 he a))
+        body (if (or big (= code 0)) "" (string/substring (stream-buf) he n a))
+        id (slot-get (+ 4072 (* k 4)))
+        z (slot-set (+ 4070 (* k 4)) -1)
+        old (stream-bank 0)
+        l (js-log-answer (js-req-url k) code (- n he))
+        r (if (= k 0)
+            (js-script-came (slot-get 4056) (if (and (= code 200) (not big)) 1 2) body)
+            (js-fetch-came id (if big 0 code) head body))]
+    (* 0 (stream-bank old))))
+
+(defn js-log-answer [(url : String @ Region) (code : I32) (n : I32)] : I32
+  (with-arena [fr :region/scratch 4096]
+    (pg-log (string/concat (string/concat (if (= code 200) "js: loaded " "js: failed ") (string/i32-to-string (if (= code 200) n code) &mut fr) &mut fr)
+                           (string/concat (if (= code 200) " bytes " " ") url &mut fr) &mut fr))))
+
+(defn js-script-came [(node : I32) (have : I32) (text : String @ Region)] : I32
+  (do (slot-set 4054 1)
+      (js-life 0 node have text)
+      (js-after)))
+
+(defn js-fetch-came [(id : I32) (code : I32) (head : String @ Region) (body : String @ Region)] : I32
+  (if (js-begin-call! (js-of) 3)
+    (js-fetch-go (js-of) id code head body (js-arena))
+    0))
+
+(defn js-fetch-go [(m : &mut Js) (id : I32) (code : I32) (head : String @ Region) (body : String @ Region) (a : Arena @ Region)] : I32
+  (do
+    (push-num! m (to-f64 id))
+    (push-num! m (to-f64 code))
+    (push-str! m head)
+    (push-str! m body)
+    (js-ticked (js-call! m 4 a))))
+
+;; ---- what the user does. The drawing pass notes which piece of source is under the click.
+(defn js-under [(px : I32) (py : I32) (w : I32) (h : I32) (i : I32)] : I32
+  (if (and (>= (slot-get 4063) px) (and (< (slot-get 4063) (+ px w)) (and (>= (slot-get 4064) py) (< (slot-get 4064) (+ py h)))))
+    (slot-set 4062 i)
+    0))
+
+;; right after a frame was drawn: the click it took in goes to the page's scripts first; what the browser would do by
+;; itself (follow the link, send the form, keep a tick) waits for their answer
+(defn js-clicked [(dest : Arena @ Region)] : I32
+  (if (or (< (slot-get 4063) 0) (not (js-on?)))
+    (* 0 (slot-set 4063 -1))
+    (let [hs (slot-get 15)
+          p (pj)
+          a (js-arena)
+          x (slot-get 4063)
+          y (slot-get 4064)
+          node (if (>= (slot-get 4062) 0) (dom-node-at (slot-get 4062)) -1)
+          url (if (>= hs 0) (resolve-href (amp-fix (string/substring (stream-buf) hs (slot-get 16) a) a) a) "")
+          c1 (slot-set 4063 -1)
+          c2 (slot-set 4062 -1)
+          c3 (clear-click)
+          k (- (slot-get 4079) 1)
+          c4 (slot-set 4079 0)
+          cn (if (>= k 0) (dom-element-at (fm-get k 0)) -1)
+          go (js-event "click" node x y "")]
+      (cond
+        ((= go 0) (js-unclick k))
+        ((and (> (string/length url) 0) (js-on?)) (go-link url dest))
+        ((>= cn 0) (js-changed cn))
+        (true 0)))))
+
+(defn js-unclick [(k : I32)] : I32
+  (do (slot-set 1096 -1)
+      (if (and (>= k 0) (< k (slot-get 1089)))
+        (if (= (fm-get k 4) 4) (* 0 (fm-set k 2 (- 1 (fm-get k 2)))) 0)
+        0)))
+
+(defn js-changed [(node : I32)] : I32
+  (do (js-event "input" node 0 0 "")
+      (js-event "change" node 0 0 "")))
+
+;; a control that a click just toggled (called while it is drawn)
+(defn js-toggled [(k : I32)] : I32
+  (* 0 (slot-set 4079 (+ k 1))))
+
+(defn js-focus-node [] : I32
+  (if (>= (slot-get 1088) 0) (dom-element-at (fm-get (slot-get 1088) 0)) -1))
+
+(defn js-value-hash [(k : I32)] : I32
+  (loop [i 0 h 7]
+    (if (>= i (fm-get k 1)) h (recur (+ i 1) (mod (+ (* h 31) (fm-ch k i)) 1000003)))))
+
+;; focus moved (by a click, a key or a script): blur, change and focus events
+(defn js-focus-moves [] : I32
+  (if (or (= (slot-get 4069) (slot-get 1088)) (not (js-on?)))
+    0
+    (let [was (slot-get 4069)
+          now (slot-get 1088)
+          s (slot-set 4069 now)
+          on (if (>= was 0) (dom-element-at (fm-get was 0)) -1)
+          c (if (and (>= on 0) (not (= (js-value-hash was) (slot-get 4068)))) (js-event "change" on 0 0 "") 0)
+          b (if (>= on 0) (js-event "blur" on 0 0 "") 0)
+          h (if (>= now 0) (slot-set 4068 (js-value-hash now)) 0)]
+      (if (and (>= now 0) (js-on?)) (js-event "focus" (js-focus-node) 0 0 "") 0))))
+
+;; a script asked for the focus, or for a node to be in view: possible once it has been written into the page and drawn
+(defn js-wishes [] : I32
+  (do (if (and (>= (slot-get 4083) 0) (js-on?)) (js-focus-wish (fm-find (dom-place (slot-get 4083)))) 0)
+      (if (>= (slot-get 4066) 0) (js-scroll-wish (slot-get 4066)) 0)))
+
+(defn js-focus-wish [(k : I32)] : I32
+  (if (< k 0) 0 (do (slot-set 4083 -1) (slot-set 1088 k) (slot-set 2 1) 0)))
+
+(defn js-scroll-wish [(r : I32)] : I32
+  (do (slot-set 4066 -1) (slot-set 4065 -1) (scroll-to r)))
+
+;; before a pass: where in the source the node to bring into view stands now
+(defn js-before-draw [] : I32
+  (if (and (<= (slot-get 4065) -10) (js-on?))
+    (slot-set 4065 (js-place-of (- -10 (slot-get 4065))))
+    0))
+
+;; keys: SDL's codes as KeyboardEvent.key names; "" for one that has none here
+(defn js-key-name [(k : I32) (dest : Arena @ Region)] : String @ Region
+  (cond
+    ((= k 13) "Enter") ((= k 27) "Escape") ((= k 9) "Tab") ((= k 8) "Backspace")
+    ((= k 1073741903) "ArrowRight") ((= k 1073741904) "ArrowLeft") ((= k 1073741905) "ArrowDown") ((= k 1073741906) "ArrowUp")
+    ((= k 1073741898) "Home") ((= k 1073741901) "End") ((= k 1073741899) "PageUp") ((= k 1073741902) "PageDown") ((= k 127) "Delete")
+    ((and (>= k 97) (<= k 122)) (js-char (if (shift-held?) (- k 32) k) dest))
+    ((and (>= k 32) (< k 127)) (js-char k dest))
+    (true "")))
+
+(defn js-char [(c : I32) (dest : Arena @ Region)] : String @ Region
+  (let [out (alloc dest String 2)
+        a (page-put-byte out 0 c)
+        b (page-put-byte out 1 0)]
+    out))
+
+;; 1 = a script took the key (Escape always reaches the browser too)
+(defn js-key [(type : String @ Region) (k : I32) (dest : Arena @ Region)] : I32
+  (if (or (not (js-on?)) (= (slot-get 3) 1))
+    0
+    (let [name (js-key-name k dest)
+          r (if (> (string/length name) 0) (js-event type (js-focus-node) 0 0 name) 1)]
+      (if (and (= r 0) (not (= k 27))) (do (slot-set 4078 1) 1) 0))))
+
+(defn js-typed [(t : String @ Region)] : I32
+  (if (and (js-on?) (>= (slot-get 1088) 0)) (js-event "input" (js-focus-node) 0 0 t) 0))
+
+;; a form is about to be sent: 0 = a script said no
+(defn js-submit [] : I32
+  (let [k (slot-get 1096)
+        quiet (slot-get 4082)
+        z (slot-set 4082 0)]
+    (cond
+      ((or (not (js-on?)) (= quiet 1)) 1)
+      ((< (fm-get k 3) 0) 1)
+      (true (js-submit-event (dom-element-at (fm-get k 3)))))))
+
+(defn js-submit-event [(form : I32)] : I32
+  (if (< form 0)
+    1
+    (let [r (js-event "submit" form 0 0 "")]
+      (if (= r 0) (do (slot-set 1096 -1) (pg-log "js: submit prevented") 0) 1))))
+
+;; before the first page: nothing is on its way
+(defn js-init [] : I32
+  (do (slot-set 4058 -1) (js-leave)))
+
+;; a file (or the built-in page) with scripts becomes a page like one from the net: scripts can change only that
+(defn js-adopt [(page : String @ Region) (n : I32)] : I32
+  (if (and (= (slot-get 6) 0) (and (= (slot-get 4054) 0) (and (= (slot-get 4055) 0) (and (= (slot-get 26) 0) (= (slot-get 4080) 0)))))
+    (if (< (js-scan page 0 n) 0) (js-adopt-now page) (slot-set 4055 1))
+    0))
+
+(defn js-adopt-now [(page : String @ Region)] : I32
+  (do (stream-reset)
+      (stream-splice 0 0 page)
+      (slot-set 6 1)
+      (slot-set 5 0)
+      (slot-set 4 -1)
+      (slot-set 2 1)
+      0))
+
+(defn js-drawn [(dest : Arena @ Region)] : I32
+  (do (js-clicked dest) (js-focus-moves) (js-wishes)))
+
+;; a key goes to the page's scripts first
+(defn js-or-key [(k : I32) (dest : Arena @ Region)] : I32
+  (do (slot-set 4078 0)
+      (if (= (js-key "keydown" k dest) 1) 0 (on-key k dest))))
+
+(defn js-key-up [(k : I32) (dest : Arena @ Region)] : I32
+  (if (= k 0) 0 (* 0 (js-key-up-go (slot-get 4078) (js-key "keyup" k dest)))))
+
+(defn js-key-up-go [(was : I32) (r : I32)] : I32
+  (slot-set 4078 was))
+
+(defn toggle-js [] : I32
+  (do (slot-set 4080 (- 1 (slot-get 4080)))
+      (pg-log (if (= (slot-get 4080) 1) "js: off (reload the page)" "js: on (reload the page)"))
+      0))
 
 (defn move-win [(dx : I32) (dy : I32)] : I32
   (do (pg-log "window: move")
@@ -5685,10 +6566,14 @@
           (let [p0 (smoke-hop frames limit dest)
                 ph (pump-h3 dest)
                 p1 (pump-net dest)
+                pa (js-adopt page n)
+                pj (js-pump dest)
                 pc (css-pump page)
                 pi (img-pump)
                 p2 (pump-static n)
+                pb (js-before-draw)
                 p3 (present-or-wait ren page n cols rows win-w win-h)
+                pk (js-drawn dest)
                 p4 (resolve-click page dest)
                 p5 (ensure-visible rows)
                 p6 (fm-submit page)]
@@ -5702,6 +6587,7 @@
 ;;   4000 embed flag   4001/4002 activated href range (-1 = none until the host calls embed-ack)
 (defn embed-init [(w : I32) (h : I32)] : I32
   (do (slot-set 4000 1)
+      (js-init)
       (slot-set 4001 -1)
       (slot-set 4002 -1)
       (slot-set 0 0)
@@ -5800,15 +6686,18 @@
                       (dest : Arena @ Region)] : I32
   (let [ph (pump-h3 dest)
         p1 (pump-net dest)
+        pj (js-pump dest)
         pc (css-pump page)
         pi (img-pump)
         p2 (pump-static n)
+        pb (js-before-draw)
         cols (/ (- win-w 24) 12)
         rows (/ (- win-h 52) 18)
         bg (clear-color ren)
         cl (sdl2-raw-render-clear ren)
         last (draw-page ren (cur-page page) (cur-start) (cur-end page) (slot-get 1) cols rows 12 12)
         ds (draw-status ren win-w win-h)
+        pk (js-drawn dest)
         p4 (resolve-click page dest)
         p5 (ensure-visible rows)
         p6 (fm-submit page)]
@@ -5858,6 +6747,7 @@
             page (if (>= fd 0) (raw-read-all fd &mut a) (embedded-page))
             n (string/length page)]
         (do
+          (js-init)
           (pg-log-n "source bytes=" n &mut a)
           (slot-set 2 1)
           (slot-set 4 -1)
