@@ -24,6 +24,7 @@
 (import image/png)
 (import v16/engine)
 (import v16/dom)
+(import v16/gc)
 (export pellegrino-run)
 (export embed-init)
 (export embed-open)
@@ -125,6 +126,12 @@
       0)
     0))
 
+;; where the value of an attribute starts, from the byte after its `=`: behind the quote, or right there when it is
+;; written without one (`type=checkbox`); -1 when there is none
+(defn value-start [(page : String @ Region) (k : I32)] : I32
+  (let [c (string/char-at page k)]
+    (cond ((or (= c 34) (= c 39)) (+ k 1)) ((or (ws? c) (or (= c 62) (= c 0))) -1) (true k))))
+
 ;; index of the byte after `href=<quote>` inside the <a ...> tag opened at i (bounded by lim), else -1
 (defn href-start [(page : String @ Region) (i : I32) (lim : I32)] : I32
   (loop [k (+ i 2)]
@@ -133,18 +140,21 @@
       (let [c (string/char-at page k)]
         (cond
           ((= c 62) -1)
-          ((and (or (= (match-at page k "href=") 1) (= (match-at page k "HREF=") 1))
-                (or (= (string/char-at page (+ k 5)) 34) (= (string/char-at page (+ k 5)) 39)))
-           (+ k 6))
+          ((and (or (= (match-at page k "href=") 1) (= (match-at page k "HREF=") 1)) (>= (value-start page (+ k 5)) 0))
+           (value-start page (+ k 5)))
           (true (recur (+ k 1))))))))
 
-;; index of the closing quote of the href value starting at s, else -1 (value not fully arrived yet)
+;; index of the closing quote of the attribute value starting at s (of the blank or `>` behind one without quotes), else
+;; -1 (value not fully arrived yet)
 (defn href-end [(page : String @ Region) (s : I32) (lim : I32)] : I32
   (let [q (string/char-at page (- s 1))]
     (loop [k s]
       (if (>= k lim)
-        -1
-        (if (= (string/char-at page k) q) k (recur (+ k 1)))))))
+        (if (and (= q 61) (= (string/char-at page k) 62)) k -1)
+        (if (value-ends? (string/char-at page k) q) k (recur (+ k 1)))))))
+
+(defn value-ends? [(c : I32) (q : I32)] : Bool
+  (if (= q 61) (or (ws? c) (= c 62)) (= c q)))
 
 ;; keyboard selection: slot 18 = selected link ordinal (-1 none), 19/20 its href range, 21 its row,
 ;; 22 link count of the last full pass, 23 = scroll the selection into view after the next draw
@@ -2518,12 +2528,11 @@
 (defn attr-start [(page : String @ Region) (a : I32) (b : I32) (lit : String @ Region)] : I32
   (let [n (string/length lit)]
     (loop [k a]
-      (if (>= (+ k (+ n 1)) b)
+      (if (>= (+ k n) b)
         -1
-        (if (and (> k 0) (ws? (string/char-at page (- k 1)))
-                 (= (match-at page k lit) 1)
-                 (or (= (string/char-at page (+ k n)) 34) (= (string/char-at page (+ k n)) 39)))
-          (+ k (+ n 1))
+        (if (and (> k 0) (and (ws? (string/char-at page (- k 1)))
+                              (and (= (match-at page k lit) 1) (>= (value-start page (+ k n)) 0))))
+          (value-start page (+ k n))
           (recur (+ k 1)))))))
 
 ;; 1 if one of the whitespace-separated class names in page[cs,ce) hashes to h
@@ -5055,7 +5064,7 @@
     ((and (> limit 0) (= frames 60) (= (slot-get 17) 4)) (move-win 48 24))
     ((and (> limit 0) (= frames 40) (= (slot-get 17) 5)) (on-click 20 20))
     ((and (> limit 0) (= frames 60) (= (slot-get 17) 5)) (smoke-type))
-    ((and (> limit 0) (= frames 80) (= (slot-get 17) 5)) (on-key (key-return) dest))
+    ((and (> limit 0) (= frames 80) (= (slot-get 17) 5)) (js-or-key (key-return) dest))
     ((and (> limit 0) (= frames 30) (= (slot-get 17) 7)) (smoke-scroll 1073741902 dest))
     ((and (> limit 0) (= frames 40) (= (slot-get 17) 7)) (smoke-scroll 1073741901 dest))
     ((and (> limit 0) (= frames 50) (= (slot-get 17) 7)) (smoke-scroll 1073741899 dest))
@@ -5750,14 +5759,13 @@
 ;; the last scroll event, 4068/4069 the focused field's value (hashed) when it got the focus, that field (-1); 4070+4k
 ;; requests (k = 0 a script's file, 1 a fetch()): state (-1 free, 0 queued, 1 over HTTP/1.0, 4 over h2), hops, id, 1 =
 ;; POST; 4078 skip the text of a key a script took, 4079 control the click toggled (+1), 4080 1 = scripts are off (F9),
-;; 4081 h2-barred bits of kind 3, 4082 a submit() (no submit event), 4083 node to focus once it is drawn (-1).
+;; 4084 the request k = 1 has left the page's site, 4085 it is for a <script>, 4081 h2-barred bits of kind 3, 4082 a submit() (no submit event), 4083 node to focus once it is drawn (-1).
 (defstruct PageJs
   (jnav : String @ Region)
   (jurl0 : String @ Region)
   (jurl1 : String @ Region)
   (jmethod : String @ Region)
-  (jbody : String @ Region)
-  (jhref : String @ Region))
+  (jbody : String @ Region))
 
 (defn js-arena [] : Arena
   #target
@@ -5809,6 +5817,8 @@
       (slot-set 4079 0)
       (slot-set 4081 0)
       (slot-set 4082 0)
+      (slot-set 4084 0)
+      (slot-set 4085 0)
       (slot-set 4083 -1)))
 
 (defn js-h1-drop [] : I32
@@ -5849,7 +5859,7 @@
 (defn js-start [] : I32
   (let [a (js-arena)
         m (js-new 30000000 (js-budget) (+ (js-budget) 2097152) a)
-        p {:jnav "" :jurl0 "" :jurl1 "" :jmethod "GET" :jbody "" :jhref ""}
+        p {:jnav "" :jurl0 "" :jurl1 "" :jmethod "GET" :jbody ""}
         old (stream-bank 0)]
     (do (js-keep-context &m a)
         (js-keep-page &p a)
@@ -5858,6 +5868,7 @@
         (slot-set 4054 1)
         (slot-set 4055 (slot-get 5))
         (js-prelude! (js-of) a)
+        (js-collects! (js-of) a)
         (stream-bank old)
         (pg-log "js: context started")
         (js-print)
@@ -5899,11 +5910,12 @@
 
 ;; ---- calling the functions the library keeps for us (see v16/dom.js): 1 an event, 2 timers, 3 a fetch() is done, 4 the
 ;; page's life. Afterwards: print, write the document back, note a dead context.
+;; Garbage is collected here: no string of the page's arena may be held across a call of this.
 (defn js-after [] : I32
   (do (js-print)
       (if (js-dead? (js-of))
         (js-off "js: out of memory, scripts are off for this page")
-        (js-sync))))
+        (do (js-sync) (js-tidy! (js-of) (js-arena)) 0))))
 
 ;; an event at a node: 0 when a script prevented what the browser does by itself
 (defn js-event [(type : String @ Region) (node : I32) (x : I32) (y : I32) (text : String @ Region)] : I32
@@ -6036,7 +6048,7 @@
   (do (slot-set 4057 -1)
       (if (or (= kind 2) (= kind 3))
         (do (pg-log "js: there is no history to go through") 0)
-        (if (= (has-prefix url "http") 1)
+        (if (and (= (has-prefix url "http") 1) (js-clean? url))
           (go-link url dest)
           (do (pg-log "js: not an address to go to") 0)))))
 
@@ -6142,6 +6154,17 @@
     (cond ((= x k) (slot-set slot -1)) ((= x last) (slot-set slot k)) (true 0))))
 
 ;; ---- what v16/dom.prn asks the browser (the module v16/page)
+;; garbage is collected: the strings of PageJs move along
+(defn page-move! [(to : Arena @ Region)] : Unit
+  (let [p (pj)]
+    (do
+      (set! (get-field p :jnav) (gc-str (get-field p :jnav) to))
+      (set! (get-field p :jurl0) (gc-str (get-field p :jurl0) to))
+      (set! (get-field p :jurl1) (gc-str (get-field p :jurl1) to))
+      (set! (get-field p :jmethod) (gc-str (get-field p :jmethod) to))
+      (set! (get-field p :jbody) (gc-str (get-field p :jbody) to))
+      unit)))
+
 (defn page-url [(a : Arena @ Region)] : String @ Region
   (if (> (string/length (cururl-get)) 0) (string/concat (cururl-get) "" a) "file:///"))
 
@@ -6230,10 +6253,77 @@
         (do (slot-set 1096 k) (slot-set 4082 1) 0)
         (recur (+ k 1))))))
 
-(defn page-fetch! [(id : I32) (url : String @ Region) (method : String @ Region) (body : String @ Region) (a : Arena @ Region)] : Bool
-  (if (or (= (has-prefix url "http") 0) (>= (slot-get 4074) 0))
+(defn page-fetch! [(id : I32) (url : String @ Region) (method : String @ Region) (body : String @ Region) (script : Bool) (a : Arena @ Region)] : Bool
+  (if (or (>= (slot-get 4074) 0) (or (not (js-may-ask? url)) (not (js-method? method))))
     false
-    (>= (js-ask 1 (string/concat url "" a) (string/concat method "" a) (string/concat body "" a) id) 0)))
+    (do (slot-set 4085 (if script 1 0))
+        (slot-set 4084 0)
+        (>= (js-ask 1 (string/concat url "" a) (string/concat method "" a) (string/concat body "" a) id) 0))))
+
+;; ---- what a page's scripts may ask for and see. This is decided here, not in their library: scripts can change that.
+;;   - only http and https, no control characters or blanks in what becomes a request line;
+;;   - an https page's scripts get nothing over plain http (someone on the way could put anything into it);
+;;   - the answer of another site is shown only when that site says so (Access-Control-Allow-Origin: * or this page's
+;;     origin); a <script>'s file from elsewhere is run, not shown, and only if it says that it is JavaScript.
+(defn js-may-ask? [(url : String @ Region)] : Bool
+  (and (or (= (has-prefix url "http://") 1) (= (url-https? url) 1))
+       (and (js-clean? url) (or (= (url-https? url) 1) (= (url-https? (cururl-get)) 0)))))
+
+(defn js-clean? [(s : String @ Region)] : Bool
+  (loop [i 0]
+    (if (>= i (string/length s))
+      true
+      (let [c (byte-at s i)] (if (or (<= c 32) (= c 127)) false (recur (+ i 1)))))))
+
+(defn js-method? [(s : String @ Region)] : Bool
+  (loop [i 0]
+    (if (>= i (string/length s)) (and (> i 0) (< i 16)) (if (letter? (string/char-at s i)) (recur (+ i 1)) false))))
+
+(defn js-same-site? [(url : String @ Region) (dest : Arena @ Region)] : Bool
+  (and (> (string/length (cururl-get)) 0) (string/str-eq? (url-origin url dest) (url-origin (cururl-get) dest))))
+
+;; the value of a header, "" none; name in lower case, with its colon
+(defn js-header [(p : String @ Region) (he : I32) (name : String @ Region) (dest : Arena @ Region)] : String @ Region
+  (loop [i (find-char p 10 0)]
+    (if (or (< i 0) (>= i he))
+      ""
+      (if (js-word-at? p (+ i 1) name)
+        (js-trim p (+ i (+ 1 (string/length name))) dest)
+        (recur (find-char p 10 (+ i 1)))))))
+
+(defn js-lower [(c : I32)] : I32
+  (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+
+(defn js-word-at? [(p : String @ Region) (i : I32) (w : String @ Region)] : Bool
+  (loop [k 0]
+    (if (>= k (string/length w)) true (if (= (js-lower (string/char-at p (+ i k))) (string/char-at w k)) (recur (+ k 1)) false))))
+
+(defn js-trim [(p : String @ Region) (i : I32) (dest : Arena @ Region)] : String @ Region
+  (let [s (js-blank-end p i)]
+    (string/substring p s (js-line-end p s) dest)))
+
+(defn js-blank-end [(p : String @ Region) (i : I32)] : I32
+  (loop [j i] (if (or (= (string/char-at p j) 32) (= (string/char-at p j) 9)) (recur (+ j 1)) j)))
+
+(defn js-line-end [(p : String @ Region) (i : I32)] : I32
+  (loop [j i] (if (or (= (string/char-at p j) 13) (or (= (string/char-at p j) 10) (= (string/char-at p j) 0))) j (recur (+ j 1)))))
+
+(defn js-origin [(dest : Arena @ Region)] : String @ Region
+  (if (> (string/length (cururl-get)) 0) (url-origin (cururl-get) dest) "null"))
+
+;; may the page have the answer in the selected bank?
+(defn js-may-see? [(k : I32) (he : I32) (dest : Arena @ Region)] : Bool
+  (cond
+    ((= k 0) true)
+    ((= (slot-get 4085) 1) (>= (js-find (js-header (stream-buf) he "content-type:" dest) "script") 0))
+    ((and (= (slot-get 4084) 0) (js-same-site? (js-req-url k) dest)) true)
+    (true (js-shared? (js-header (stream-buf) he "access-control-allow-origin:" dest) dest))))
+
+(defn js-shared? [(v1 : String @ Region) (dest : Arena @ Region)] : Bool
+  (or (string/str-eq? v1 "*") (string/str-eq? v1 (js-origin dest))))
+
+(defn js-find [(s : String @ Region) (w : String @ Region)] : I32
+  (loop [i 0] (cond ((>= i (string/length s)) -1) ((js-word-at? s i w) i) (true (recur (+ i 1))))))
 
 ;; ---- requests: k 0 the file of the script that is waited for, 1 a fetch(). Over the page's HTTP/2 connection when they
 ;; are of its origin (kind 3 of the sub-resources), else over HTTP/1.0 through stream bank 1, taking turns with the
@@ -6279,6 +6369,7 @@
       ((>= (slot-get 1641) 0) 0)
       ((and (> (slot-get 4012) 0) (and (= (h2-barred 3 k) 0) (= (same-origin? url dest) 1))) 0)
       ((and https (or (>= (slot-get 4) 0) (> (slot-get 4012) 0))) 0)
+      ((not (js-may-ask? url)) (do (pg-log (string/concat "js: not allowed " url dest)) (js-answered k 0 0)))
       (true (js-h1-open k url dest)))))
 
 (defn js-h1-open [(k : I32) (url : String @ Region) (dest : Arena @ Region)] : I32
@@ -6301,14 +6392,17 @@
         body (if post (get-field (pj) :jbody) "")
         r1 (string/concat (string/concat (if post (get-field (pj) :jmethod) "GET") " " dest) path dest)
         r2 (string/concat (string/concat r1 " HTTP/1.0\r\nHost: " dest) (host-header host port url dest) dest)
-        r3 (string/concat r2 "\r\nUser-Agent: PELLEGRINO/v1\r\nAccept: */*\r\nConnection: close\r\n" dest)
-        r4 (if post (string/concat (string/concat (string/concat r3 (js-body-type body) dest) (string/i32-to-string (string/length body) dest) dest) "\r\n" dest) r3)]
+        away (not (js-same-site? url dest))
+        r2b (if (and away (= k 1)) (string/concat (string/concat r2 "\r\nOrigin: " dest) (js-origin dest) dest) r2)
+        r3 (string/concat r2b "\r\nUser-Agent: PELLEGRINO/v1\r\nAccept: */*\r\nConnection: close\r\n" dest)
+        r4 (if post (string/concat (string/concat (string/concat r3 (js-body-type body away) dest) (string/i32-to-string (string/length body) dest) dest) "\r\n" dest) r3)]
     (string/concat (string/concat r4 "\r\n" dest) body dest)))
 
-(defn js-body-type [(body : String @ Region)] : String @ Region
+;; (another site gets JSON as plain text, as a browser that has not asked it first would send it)
+(defn js-body-type [(body : String @ Region) (away : Bool)] : String @ Region
   (let [c (if (> (string/length body) 0) (string/char-at body 0) 0)]
     (if (or (= c 123) (= c 91))
-      "Content-Type: application/json\r\nContent-Length: "
+      (if away "Content-Type: text/plain;charset=UTF-8\r\nContent-Length: " "Content-Type: application/json\r\nContent-Length: ")
       "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")))
 
 (defn js-h1-receive [(dest : Arena @ Region)] : I32
@@ -6333,9 +6427,12 @@
         e (if (< a 0) 0 (find-char buf 13 a))
         url (if (< a 0) "" (resolve-from (js-req-url k) (string/substring buf a (if (< e 0) he e) dest) dest))
         hops (slot-get (+ 4071 (* k 4)))]
-    (if (or (>= hops 4) (= (has-prefix url "http") 0))
+    (if (or (>= hops 4) (not (js-may-ask? url)))
       (js-answered k 0 0)
-      (js-ask-again k (string/concat url "" (js-arena)) (+ hops 1)))))
+      (do (js-leaves-site k dest) (js-ask-again k (string/concat url "" (js-arena)) (+ hops 1))))))
+
+(defn js-leaves-site [(k : I32) (dest : Arena @ Region)] : I32
+  (if (and (= k 1) (not (js-same-site? (js-req-url k) dest))) (slot-set 4084 1) 0))
 
 (defn js-ask-again [(k : I32) (url : String @ Region) (hops : I32)] : I32
   (let [p (pj)]
@@ -6349,6 +6446,17 @@
 
 ;; the selected bank holds request k's whole answer, its head up to `he` (code 0: there is none)
 (defn js-answered [(k : I32) (code : I32) (he : I32)] : I32
+  (if (or (= code 0) (js-see k he))
+    (js-answer k code he)
+    (js-answer k 0 he)))
+
+(defn js-see [(k : I32) (he : I32)] : Bool
+  (with-arena [fr :region/scratch 4096]
+    (let [ok (js-may-see? k he &mut fr)
+          l (if ok 0 (pg-log (string/concat "js: not for this page (cross-origin): " (js-req-url k) &mut fr)))]
+      ok)))
+
+(defn js-answer [(k : I32) (code : I32) (he : I32)] : I32
   (let [a (js-arena)
         n (stream-len)
         big (> (- n he) 4194304)
@@ -6398,12 +6506,10 @@
   (if (or (< (slot-get 4063) 0) (not (js-on?)))
     (* 0 (slot-set 4063 -1))
     (let [hs (slot-get 15)
-          p (pj)
-          a (js-arena)
           x (slot-get 4063)
           y (slot-get 4064)
           node (if (>= (slot-get 4062) 0) (dom-node-at (slot-get 4062)) -1)
-          url (if (>= hs 0) (resolve-href (amp-fix (string/substring (stream-buf) hs (slot-get 16) a) a) a) "")
+          url (if (>= hs 0) (resolve-href (amp-fix (string/substring (stream-buf) hs (slot-get 16) dest) dest) dest) "")
           c1 (slot-set 4063 -1)
           c2 (slot-set 4062 -1)
           c3 (clear-click)
@@ -6493,7 +6599,7 @@
       (if (and (= r 0) (not (= k 27))) (do (slot-set 4078 1) 1) 0))))
 
 (defn js-typed [(t : String @ Region)] : I32
-  (if (and (js-on?) (>= (slot-get 1088) 0)) (js-event "input" (js-focus-node) 0 0 t) 0))
+  (if (and (js-on?) (>= (slot-get 1088) 0)) (* 0 (js-event "input" (js-focus-node) 0 0 t)) 0))
 
 ;; a form is about to be sent: 0 = a script said no
 (defn js-submit [] : I32
@@ -6729,6 +6835,7 @@
             smv (has-prefix arg "--smoke-move=")
             sfm (has-prefix arg "--smoke-form=")
             sky (has-prefix arg "--smoke-keys=")
+            sjs (has-prefix arg "--smoke-js=")
             sx (if (or (= smv 1) (or (= sfm 1) (= sky 1))) 1 0)
             sp (if (= snav 1) (find-char arg 32 12) -1)
             url (cond
@@ -6737,6 +6844,7 @@
                   ((= stab 1) (string/substring arg 12 (string/length arg) &mut a))
                   ((= stog 1) (string/substring arg 15 (string/length arg) &mut a))
                   ((= sx 1) (string/substring arg 13 (string/length arg) &mut a))
+                  ((= sjs 1) (string/substring arg 11 (string/length arg) &mut a))
                   ((and (= snav 1) (> sp 0)) (string/substring arg 12 sp &mut a))
                   (true arg))
             pre (if (and (= snav 1) (> sp 0))
@@ -6780,7 +6888,7 @@
                         (slot-set 1094 -1)
                         (clear-click)
                         (if (= isurl 1) (start-nav url &mut a) 0)
-                        (frame-loop ren page n 1280 720 (if (= sx 1) 400 (if (or smoke (= surl 1) (= snav 1) (= sclk 1) (= stab 1) (= stog 1)) 120 0)) &mut a)
+                        (frame-loop ren page n 1280 720 (if (or (= sx 1) (= sjs 1)) 400 (if (or smoke (= surl 1) (= snav 1) (= sclk 1) (= stab 1) (= stog 1)) 120 0)) &mut a)
                         (sdl2-raw-destroy-renderer ren)
                         (sdl2-raw-destroy-window win)
                         (pg-log "clean exit")

@@ -32,6 +32,7 @@ parena_compile_c(
         "@parena//stdlib:v16/prelude.prn",
         "@parena//stdlib:v16/domjs.prn",
         "@parena//stdlib:v16/dom.prn",
+        "@parena//stdlib:v16/gc.prn",
         "@parena//stdlib:v16/engine.prn",
     ],
 )

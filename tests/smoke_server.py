@@ -5,7 +5,7 @@
 
 Serves files under ROOT. /slow/<file> answers <file> after a 0.4 s pause (a stylesheet that arrives after the page
 has already painted). /old answers 301 -> /index.html (relative) and, with --redirect-to, /hop answers
-301 -> that absolute URL. /hang sends headers and a few bytes, then holds the connection open (a page that
+301 -> that absolute URL. /cors/<file> is <file> with Access-Control-Allow-Origin: *. /hang sends headers and a few bytes, then holds the connection open (a page that
 is still streaming). /trunc promises Content-Length: 100000, sends a few bytes and drops the connection
 (over TLS: without a close_notify). With --alt-svc VALUE every response carries `Alt-Svc: VALUE`. With CERT and KEY it speaks TLS. Prints nothing; killed by the test.
 """
@@ -45,6 +45,9 @@ def main():
                     return super().do_GET()
                 except (BrokenPipeError, ConnectionResetError):
                     return
+            if self.path.startswith("/cors/"):
+                self.path = self.path[5:]
+                self.cors = True
             if self.path == "/old":
                 self.send_response(301)
                 self.send_header("Location", "/index.html")
@@ -84,7 +87,11 @@ def main():
             self.end_headers()
             self.wfile.write(out)
 
+        cors = False
+
         def end_headers(self):
+            if self.cors:
+                self.send_header("Access-Control-Allow-Origin", "*")
             if alt_svc:
                 self.send_header("Alt-Svc", alt_svc)
             super().end_headers()
